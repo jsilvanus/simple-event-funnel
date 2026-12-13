@@ -1,5 +1,4 @@
 import logging
-import os
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
@@ -127,8 +126,8 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
 
     def _request_headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
-        # Token from the tenant config (set via admin API), else from the environment; never in the repo.
-        bearer = self.source_config.get("bearer_token") or os.getenv("KIRKON_TAPAHTUMAT_TOKEN")
+        # Per-tenant token: stored in this tenant's source_config (set via the admin API, masked on read).
+        bearer = self.source_config.get("bearer_token")
         if isinstance(bearer, str) and bearer.strip():
             headers["Authorization"] = f"Bearer {bearer.strip()}"
         extra = self.source_config.get("headers")
