@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
@@ -7,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .katrina_client import KatrinaClient, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE
+from .katrina_client import KatrinaClient, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
 from .models import EventDetail, RoomReservation, SlideSnippets, TenantConfig
 from .normalizer import clean_html_text, format_date_display, format_time_display, normalize_event
 
@@ -126,7 +127,8 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
 
     def _request_headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
-        bearer = self.source_config.get("bearer_token")
+        # Token from the tenant config (set via admin API), else from the environment; never in the repo.
+        bearer = self.source_config.get("bearer_token") or os.getenv("KIRKON_TAPAHTUMAT_TOKEN")
         if isinstance(bearer, str) and bearer.strip():
             headers["Authorization"] = f"Bearer {bearer.strip()}"
         extra = self.source_config.get("headers")
@@ -148,7 +150,7 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
         return params
 
     async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
-        if self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_configured):
+        if use_mock_events(self.mock_mode, self.is_configured):
             logger.info("Using simulated kirkon-tapahtumat event feed (mock mode) for tenant=%s", self.tenant_id)
             self._is_online = True
             self._last_successful_sync = datetime.now()
@@ -185,7 +187,7 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
             self._is_online = False
             self._last_error = str(exc)
             logger.error("Error fetching kirkon-tapahtumat for tenant=%s: %s", self.tenant_id, exc)
-            if self.mock_mode == "auto":
+            if self.mock_mode == "auto" and mock_events_enabled():
                 events = self._generate_mock_events()
                 return events, [e.model_dump() for e in events]
             raise
@@ -242,7 +244,7 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
 
     async def test_connection(self) -> Dict[str, Any]:
         started = time.perf_counter()
-        is_mock = self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_configured)
+        is_mock = use_mock_events(self.mock_mode, self.is_configured)
         try:
             events, _ = await self.fetch_events()
             groups = await self.fetch_main_groups()
@@ -277,7 +279,7 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
             "reachable": self._is_online,
             "last_successful_sync": self._last_successful_sync.isoformat() if self._last_successful_sync else None,
             "last_error": self._last_error,
-            "mock_mode": self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_configured),
+            "mock_mode": use_mock_events(self.mock_mode, self.is_configured),
         }
 
     def _generate_mock_events(self) -> List[EventDetail]:

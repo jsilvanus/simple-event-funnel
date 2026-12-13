@@ -181,3 +181,38 @@ def test_kirkon_tapahtumat_v2_sieve_payload_shape():
     assert detail.category == "Yleinen"
     assert detail.link_url == "https://www.riihimaenseurakunta.fi/tapahtumat/messu"
     assert detail.modified_at == "2026-12-07T12:00:00+02:00"
+
+
+def test_mock_events_only_when_flag_is_set(monkeypatch):
+    import asyncio as _asyncio
+    from src.adapters import KirkonTapahtumatAdapter as Kt
+    from src.models import TenantConfig
+
+    tenant = TenantConfig(
+        id="kt-live",
+        name="Kirkon tapahtumat",
+        source_type="kirkon-tapahtumat",
+        base_url="http://127.0.0.1:9",  # nothing listens here: upstream failure
+        events_endpoint="sieve",
+        mock_mode="auto",
+    )
+    monkeypatch.delenv("MOCK_EVENTS", raising=False)
+    adapter = Kt(tenant)
+    with pytest.raises(Exception):
+        _asyncio.run(adapter.fetch_events())
+    assert adapter.get_health()["mock_mode"] is False
+
+    monkeypatch.setenv("MOCK_EVENTS", "1")
+    events, _ = _asyncio.run(Kt(tenant).fetch_events())
+    assert events and events[0].id.startswith("kt-mock")
+
+
+def test_kirkon_token_from_environment(monkeypatch):
+    from src.adapters import KirkonTapahtumatAdapter as Kt
+    from src.models import TenantConfig
+
+    tenant = TenantConfig(id="kt", name="KT", source_type="kirkon-tapahtumat", base_url="https://kirkontapahtumat.fi/api/v2", events_endpoint="sieve", mock_mode="never")
+    monkeypatch.setenv("KIRKON_TAPAHTUMAT_TOKEN", "env-token")
+    assert Kt(tenant)._request_headers()["Authorization"] == "Bearer env-token"
+    monkeypatch.delenv("KIRKON_TAPAHTUMAT_TOKEN")
+    assert "Authorization" not in Kt(tenant)._request_headers()
