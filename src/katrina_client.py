@@ -14,6 +14,15 @@ KATRINA_BASE_URL = os.getenv("KATRINA_BASE_URL", "https://www.katrina.fi/data/sr
 KATRINA_API_TOKEN = os.getenv("KATRINA_API_TOKEN", "")
 MOCK_MODE = os.getenv("KATRINA_MOCK_MODE", "auto")  # 'auto', 'always', 'never'
 
+
+def mock_events_enabled() -> bool:
+    """Simulated events are only produced when MOCK_EVENTS is set (dev and test). Read per call."""
+    return os.getenv("MOCK_EVENTS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def use_mock_events(mode: str, configured: bool) -> bool:
+    return mock_events_enabled() and (mode == "always" or (mode == "auto" and not configured))
+
 _KATRINA_URL_RE = re.compile(r"/data/([^/]+)/([^/]+)/lehteen/?$")
 
 
@@ -85,7 +94,7 @@ class KatrinaClient:
         Fetches events from Katrina's configured events endpoint (default: lehteen.php).
         Falls back to mock parish events if token is not configured or in auto-mock mode.
         """
-        if (self.mock_mode == "always") or (self.mock_mode == "auto" and not self.is_configured):
+        if use_mock_events(self.mock_mode, self.is_configured):
             logger.info("Using simulated Katrina parish event feed (mock mode) for tenant=%s", self.tenant_id)
             self._is_online = True
             self._last_successful_sync = datetime.now()
@@ -121,14 +130,14 @@ class KatrinaClient:
             self._is_online = False
             self._last_error = str(exc)
             logger.error("Error communicating with Katrina ERP for tenant=%s: %s", self.tenant_id, exc)
-            if self.mock_mode == "auto":
+            if self.mock_mode == "auto" and mock_events_enabled():
                 logger.warning("Falling back to simulated events due to Katrina error for tenant=%s", self.tenant_id)
                 return self._generate_mock_events()
             raise
 
     async def fetch_main_groups(self) -> List[Dict[str, str]]:
         """Fetches main groups from configured groups endpoint (default: paaryhmat.php)."""
-        if (self.mock_mode == "always") or (self.mock_mode == "auto" and not self.is_configured):
+        if use_mock_events(self.mock_mode, self.is_configured):
             return [
                 {"id": "1", "paaryhma": self.tenant_name},
                 {"id": "2", "paaryhma": "Keskuskirkko"},
@@ -147,7 +156,7 @@ class KatrinaClient:
     async def test_connection(self) -> Dict[str, Any]:
         """Tests connectivity to the tenant's Katrina www-module endpoints without mutating cache."""
         started = time.perf_counter()
-        is_mock = (self.mock_mode == "always") or (self.mock_mode == "auto" and not self.is_configured)
+        is_mock = use_mock_events(self.mock_mode, self.is_configured)
         if is_mock:
             events = self._generate_mock_events()
             groups = await self.fetch_main_groups()
@@ -217,7 +226,7 @@ class KatrinaClient:
             "reachable": self._is_online,
             "last_successful_sync": self._last_successful_sync.isoformat() if self._last_successful_sync else None,
             "last_error": self._last_error,
-            "mock_mode": (self.mock_mode == "always") or (self.mock_mode == "auto" and not self.is_configured),
+            "mock_mode": use_mock_events(self.mock_mode, self.is_configured),
         }
 
     def _generate_mock_events(self) -> List[KatrinaRawEvent]:
