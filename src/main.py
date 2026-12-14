@@ -33,8 +33,8 @@ from .models import (
     TenantTestResult,
 )
 from .katrina_client import mask_token, parse_katrina_base_url
-from .adapters import EventSourceAdapter, create_adapter
-from .canva_table import build_upcoming_events_table, build_single_event_table
+from .adapters import EventSourceAdapter, MapsNotSupported, MapUpstreamError, create_adapter
+from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
 from .auth import verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
 from .root_page import render_root_page
@@ -123,7 +123,12 @@ async def build_discovery_registration_payload() -> Dict[str, Any]:
                 "table_endpoints": [
                     "/api/v1/canva/table/upcoming",
                     "/api/v1/canva/table/single/{id}",
-                ]
+                    "/api/v1/canva/table/maps",
+                ],
+                "map_endpoints": [
+                    "/api/v1/maps",
+                    "/api/v1/maps/{slug}/{date}/{zoom}.svg",
+                ],
             },
         },
         "disabled": False,
@@ -504,6 +509,73 @@ async def get_canva_single_event_table(
     """Returns a 1-row Canva DataTable for a single event spotlight slide."""
     event = await get_event_by_id(id=id, tenant_cfg=tenant_cfg)
     return build_single_event_table(event)
+
+
+MAP_ZOOM_MIN, MAP_ZOOM_MAX = 6, 17
+
+
+def _map_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, MapsNotSupported):
+        return HTTPException(status_code=404, detail="This tenant's event source has no map views.")
+    status = exc.status if isinstance(exc, MapUpstreamError) else 502
+    # Upstream auth failures are a SiEvE configuration problem, not the caller's.
+    if status in (401, 403):
+        status = 502
+    detail = exc.detail if isinstance(exc, MapUpstreamError) else "Map upstream error"
+    return HTTPException(status_code=status, detail=detail)
+
+
+async def fetch_map_views(tenant: TenantConfig) -> Dict[str, Any]:
+    try:
+        return await get_event_adapter(tenant).list_map_views()
+    except (MapsNotSupported, MapUpstreamError) as exc:
+        raise _map_http_error(exc)
+
+
+@app.get("/api/v1/maps", tags=["Maps"])
+async def list_map_views(tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant)):
+    """Saved map views of the tenant (Kirkon tapahtumat sieve-map); svg_url_template points at this service."""
+    data = await fetch_map_views(tenant_cfg)
+    for view in data.get("views", []):
+        view["svg_url_template"] = (
+            f"/api/v1/maps/{view.get('slug')}/{{date}}/{{zoom}}.svg?tenant={tenant_cfg.id}"
+        )
+    return data
+
+
+@app.get("/api/v1/maps/{slug}/{day}/{zoom}.svg", tags=["Maps"], response_class=Response)
+async def get_map_svg(
+    slug: str = Path(..., pattern=r"^[a-z0-9-]{1,80}$"),
+    day: date = Path(..., description="YYYY-MM-DD"),
+    zoom: int = Path(..., ge=MAP_ZOOM_MIN, le=MAP_ZOOM_MAX),
+    w: Optional[int] = Query(None, ge=200, le=4096),
+    h: Optional[int] = Query(None, ge=200, le=4096),
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+):
+    """Vector map SVG with the day's events, rendered upstream and proxied (Canva-safe SVG)."""
+    try:
+        svg, headers = await get_event_adapter(tenant_cfg).fetch_map_svg(slug, day.isoformat(), zoom, w, h)
+    except (MapsNotSupported, MapUpstreamError) as exc:
+        raise _map_http_error(exc)
+    headers["Cache-Control"] = "private, max-age=300"
+    return Response(content=svg, media_type="image/svg+xml", headers=headers)
+
+
+@app.get("/api/v1/canva/table/maps", response_model=CanvaDataTable, tags=["Canva Connector"])
+async def get_canva_map_views_table(
+    request: Request,
+    map_date: Optional[date] = Query(None, alias="date"),
+    zoom: int = Query(14, ge=MAP_ZOOM_MIN, le=MAP_ZOOM_MAX),
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+):
+    """Canva DataTable of the tenant's map views with absolute SVG URLs for the given date and zoom."""
+    data = await fetch_map_views(tenant_cfg)
+    day = (map_date or date.today()).isoformat()
+    base = get_mcp_public_url(str(request.base_url))
+    return build_map_views_table(
+        data.get("views", []),
+        lambda slug: f"{base}/api/v1/maps/{slug}/{day}/{zoom}.svg?tenant={tenant_cfg.id}",
+    )
 
 
 @app.get("/.well-known/tunnus-discovery", response_model=TunnusDiscoveryManifest, tags=["Discovery"])

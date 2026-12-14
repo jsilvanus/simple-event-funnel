@@ -1,4 +1,5 @@
 import os
+import re
 import hmac
 import json
 import logging
@@ -17,6 +18,7 @@ from .auth import (
     map_groups_to_roles,
     verify_tenant_request_auth,
 )
+from .adapters import MapsNotSupported, MapUpstreamError
 from .database import db_manager
 from .models import TenantConfig
 
@@ -109,7 +111,15 @@ async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
         }
 
 
-def _public_tenant_tools() -> List[Dict[str, Any]]:
+MAP_TOOL_NAMES = ("list_map_views", "get_map_svg")
+
+
+def _public_tenant_tools(include_maps: bool = True) -> List[Dict[str, Any]]:
+    tools = _all_public_tenant_tools()
+    return tools if include_maps else [t for t in tools if t["name"] not in MAP_TOOL_NAMES]
+
+
+def _all_public_tenant_tools() -> List[Dict[str, Any]]:
     return [
         {
             "name": "list_events",
@@ -152,6 +162,29 @@ def _public_tenant_tools() -> List[Dict[str, Any]]:
             "name": "list_venues",
             "description": "List church venues and addresses.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "list_map_views",
+            "description": "List saved map views (Kirkon tapahtumat sources only) with their SVG URL templates.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "get_map_svg",
+            "description": "Render a saved map view as a Canva-safe SVG with the day's events (Kirkon tapahtumat sources only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string", "description": "Map view slug from list_map_views"},
+                    "date": {"type": "string", "description": "Date YYYY-MM-DD"},
+                    "zoom": {"type": "integer", "minimum": 6, "maximum": 17, "default": 14},
+                    "width": {"type": "integer", "minimum": 200, "maximum": 4096},
+                    "height": {"type": "integer", "minimum": 200, "maximum": 4096},
+                },
+                "required": ["slug", "date"],
+                "additionalProperties": False,
+            },
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
     ]
@@ -274,7 +307,7 @@ async def handle_mcp_request(
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        tools = _public_tenant_tools() if scoped_tenant else _platform_superuser_tools()
+        tools = _public_tenant_tools(scoped_tenant.source_type == "kirkon-tapahtumat") if scoped_tenant else _platform_superuser_tools()
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -346,7 +379,7 @@ async def _execute_tool(
             return _err_result(str(exc.detail))
     else:
         # Per-tenant public MCP: only public read tools allowed
-        if name not in ("list_events", "get_event", "list_categories", "list_venues"):
+        if name not in ("list_events", "get_event", "list_categories", "list_venues", "list_map_views", "get_map_svg"):
             return _err_result(f"Tool '{name}' is not available on per-tenant public MCP.")
         tenant_cfg = scoped_tenant
         if tenant_cfg.auth_mode != "none":
@@ -424,6 +457,33 @@ async def _execute_tool(
             if e.venue and e.venue not in venues:
                 venues[e.venue] = {"name": e.venue, "address": e.venue_address}
         return _ok_result({"tenant": tenant_cfg.id, "venues": list(venues.values())})
+
+    if name in ("list_map_views", "get_map_svg"):
+        adapter = get_client_fn(tenant_cfg)
+        try:
+            if name == "list_map_views":
+                data = await adapter.list_map_views()
+                for view in data.get("views", []):
+                    view["svg_url_template"] = f"/api/v1/maps/{view.get('slug')}/{{date}}/{{zoom}}.svg?tenant={tenant_cfg.id}"
+                return _ok_result({"tenant": tenant_cfg.id, **data})
+            slug = str(args.get("slug", "")).strip()
+            day = str(args.get("date", "")).strip()
+            try:
+                zoom = int(args.get("zoom", 14))
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                return _err_result("Parameters 'date' (YYYY-MM-DD) and 'zoom' (6-17) must be valid.")
+            if not re.fullmatch(r"[a-z0-9-]{1,80}", slug) or not 6 <= zoom <= 17:
+                return _err_result("Parameters 'slug' or 'zoom' are invalid.")
+            svg, headers = await adapter.fetch_map_svg(slug, day, zoom, args.get("width"), args.get("height"))
+            payload: Dict[str, Any] = {"tenant": tenant_cfg.id, "slug": slug, "date": day, "zoom": zoom, "svg": svg.decode("utf-8")}
+            if headers.get("X-Sieve-Map-Warning"):
+                payload["warning"] = headers["X-Sieve-Map-Warning"]
+            return _ok_result(payload)
+        except MapsNotSupported:
+            return _err_result("This tenant's event source has no map views.")
+        except MapUpstreamError as exc:
+            return _err_result(f"Map upstream error ({exc.status}): {exc.detail}")
 
     if name == "sync_tenant":
         events = await sync_fn(tenant_cfg)

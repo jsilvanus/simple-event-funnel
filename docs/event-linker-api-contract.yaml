@@ -226,6 +226,83 @@ paths:
               schema:
                 $ref: '#/components/schemas/CanvaDataTableResponse'
 
+  /api/v1/maps:
+    get:
+      tags:
+        - Maps
+      summary: Vuokralaisen tallennetut karttanäkymät (vain Kirkon tapahtumat -lähde)
+      description: |
+        Välittää Kirkon tapahtumat -palvelun `sieve-map`-listauksen vuokralaisen omalla tokenilla.
+        Jokaiselle näkymälle lisätään `svg_url_template`, joka osoittaa tähän palveluun.
+        Lähteille ilman karttatukea (esim. Katrina) palautetaan 404.
+      operationId: listMapViews
+      responses:
+        '200':
+          description: Karttanäkymät
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/maps/{slug}/{day}/{zoom}.svg:
+    get:
+      tags:
+        - Maps
+      summary: Karttanäkymä SVG-kuvana päivän tapahtumilla (Canva-yhteensopiva)
+      operationId: getMapSvg
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9-]{1,80}$' }
+        - name: day
+          in: path
+          required: true
+          schema: { type: string, format: date }
+        - name: zoom
+          in: path
+          required: true
+          schema: { type: integer, minimum: 6, maximum: 17 }
+        - name: w
+          in: query
+          schema: { type: integer, minimum: 200, maximum: 4096 }
+        - name: h
+          in: query
+          schema: { type: integer, minimum: 200, maximum: 4096 }
+      responses:
+        '200':
+          description: SVG-kartta. Yli 7 päivän päähän päivälle palautetaan otsake `X-Sieve-Map-Warning`.
+          content:
+            image/svg+xml:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/canva/table/maps:
+    get:
+      tags:
+        - Canva Connector
+      summary: Canva DataTable karttanäkymistä ja niiden SVG-osoitteista
+      operationId: getCanvaMapViewsTable
+      parameters:
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+          description: Päivä (oletus tänään)
+        - name: zoom
+          in: query
+          schema: { type: integer, minimum: 6, maximum: 17, default: 14 }
+      responses:
+        '200':
+          description: Rivi per karttanäkymä (karttanimi, tunniste, kartta_svg_url)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CanvaDataTableResponse'
+
   /api/v1/canva/table/single/{id}:
     get:
       tags:
