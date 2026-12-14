@@ -1,5 +1,7 @@
 import os
 import asyncio
+import time
+from collections import OrderedDict
 import logging
 from pathlib import Path as FilePath
 from contextlib import asynccontextmanager
@@ -34,7 +36,7 @@ from .models import (
     TenantTestResult,
 )
 from .katrina_client import mask_token, parse_katrina_base_url
-from .adapters import EventSourceAdapter, MapsNotSupported, MapUpstreamError, create_adapter
+from .adapters import EventSourceAdapter, HELSINKI_TZ, MapsNotSupported, MapUpstreamError, create_adapter
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
 from .auth import verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
@@ -72,6 +74,8 @@ def invalidate_tenant_cache(tenant_id: str) -> None:
     _tenant_adapters.pop(tenant_id, None)
     _l1_cache.pop(tenant_id, None)
     _l1_timestamps.pop(tenant_id, None)
+    for key in [k for k in _map_svg_cache if k[0] == tenant_id]:
+        del _map_svg_cache[key]
 
 
 def event_source_for(tenant: TenantConfig) -> EventSource:
@@ -541,6 +545,36 @@ async def get_canva_single_event_table(
 
 MAP_ZOOM_MIN, MAP_ZOOM_MAX = 6, 17
 
+# Rendered map SVGs: TTL slides with each use (1 day since last use). Entries for today/future dates
+# also expire MAP_SVG_FRESH_SECONDS after they were fetched, since their events can still change.
+MAP_SVG_IDLE_TTL_SECONDS = int(os.getenv("MAP_SVG_IDLE_TTL_SECONDS", "86400"))
+MAP_SVG_FRESH_SECONDS = int(os.getenv("MAP_SVG_FRESH_SECONDS", "900"))
+MAP_SVG_CACHE_MAX_BYTES = int(os.getenv("MAP_SVG_CACHE_MAX_BYTES", str(64 * 1024 * 1024)))
+# key -> (svg, headers, fetched_at, last_used, is_final)
+_map_svg_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+
+
+def _map_cache_get(key: tuple, now: float):
+    entry = _map_svg_cache.get(key)
+    if entry is None:
+        return None
+    svg, headers, fetched_at, last_used, is_final = entry
+    if now - last_used > MAP_SVG_IDLE_TTL_SECONDS or (not is_final and now - fetched_at > MAP_SVG_FRESH_SECONDS):
+        del _map_svg_cache[key]
+        return None
+    _map_svg_cache[key] = (svg, headers, fetched_at, now, is_final)
+    _map_svg_cache.move_to_end(key)
+    return svg, headers
+
+
+def _map_cache_put(key: tuple, svg: bytes, headers: Dict[str, str], now: float, is_final: bool) -> None:
+    _map_svg_cache[key] = (svg, dict(headers), now, now, is_final)
+    _map_svg_cache.move_to_end(key)
+    total = sum(len(e[0]) for e in _map_svg_cache.values())
+    while total > MAP_SVG_CACHE_MAX_BYTES and len(_map_svg_cache) > 1:
+        _, evicted = _map_svg_cache.popitem(last=False)
+        total -= len(evicted[0])
+
 
 def _map_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, MapsNotSupported):
@@ -585,10 +619,19 @@ async def get_map_svg(
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
 ):
     """Vector map SVG with the day's events, rendered upstream and proxied (Canva-safe SVG)."""
-    try:
-        svg, headers = await get_event_adapter(tenant_cfg).fetch_map_svg(slug, day.isoformat(), zoom, w, h)
-    except (MapsNotSupported, MapUpstreamError) as exc:
-        raise _map_http_error(exc)
+    key = (tenant_cfg.id, slug, day.isoformat(), zoom, w, h)
+    now = time.monotonic()
+    cached = _map_cache_get(key, now)
+    if cached:
+        svg, headers = cached
+        headers = {**headers, "X-Sieve-Cache": "hit"}
+    else:
+        try:
+            svg, headers = await get_event_adapter(tenant_cfg).fetch_map_svg(slug, day.isoformat(), zoom, w, h)
+        except (MapsNotSupported, MapUpstreamError) as exc:
+            raise _map_http_error(exc)
+        _map_cache_put(key, svg, headers, now, is_final=day < datetime.now(HELSINKI_TZ).date())
+        headers = {**headers, "X-Sieve-Cache": "miss"}
     headers["Cache-Control"] = "private, max-age=300"
     return Response(content=svg, media_type="image/svg+xml", headers=headers)
 

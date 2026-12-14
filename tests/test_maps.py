@@ -113,6 +113,45 @@ def test_map_endpoints_mcp_and_canva(monkeypatch):
     asyncio.run(_run())
 
 
+def test_svg_cache_hits_and_expiry(monkeypatch):
+    from src import main as m
+    m._map_svg_cache.clear()
+    calls = []
+
+    async def fake_svg(self, slug, day, zoom, width=None, height=None):
+        calls.append((slug, day, zoom))
+        return SVG, {}
+
+    monkeypatch.setattr(KirkonTapahtumatAdapter, "fetch_map_svg", fake_svg)
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            await c.post("/api/v1/admin/tenants", json={
+                "id": "kt", "name": "KT", "source_type": "kirkon-tapahtumat",
+                "base_url": "https://kirkontapahtumat.fi/api/v2/sieve", "mock_mode": "always"})
+            url = "/api/v1/maps/keskusta/2020-01-01/14.svg?tenant=kt"  # past date: final, idle TTL only
+            assert (await c.get(url)).headers["x-sieve-cache"] == "miss"
+            assert (await c.get(url)).headers["x-sieve-cache"] == "hit"
+            assert len(calls) == 1
+            # idle for more than a day -> expired
+            key = next(iter(m._map_svg_cache))
+            svg, h, fetched, last, final = m._map_svg_cache[key]
+            m._map_svg_cache[key] = (svg, h, fetched, last - m.MAP_SVG_IDLE_TTL_SECONDS - 1, final)
+            assert (await c.get(url)).headers["x-sieve-cache"] == "miss"
+            assert len(calls) == 2
+            # today's map is not final: expires after the freshness window even if used continuously
+            today = "/api/v1/maps/keskusta/2999-01-01/14.svg?tenant=kt"
+            await c.get(today)
+            key = [k for k in m._map_svg_cache if k[2] == "2999-01-01"][0]
+            svg, h, fetched, last, final = m._map_svg_cache[key]
+            assert final is False
+            m._map_svg_cache[key] = (svg, h, fetched - m.MAP_SVG_FRESH_SECONDS - 1, last, final)
+            assert (await c.get(today)).headers["x-sieve-cache"] == "miss"
+
+    asyncio.run(_run())
+    m._map_svg_cache.clear()
+
+
 def test_katrina_tenant_has_no_maps():
     async def _run():
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
