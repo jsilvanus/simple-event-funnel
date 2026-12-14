@@ -31,8 +31,13 @@ Palvelu tarjoaa:
 | `GET` | `/api/v1/venues` | Seurakunnan tilat, osoitteet ja julkiset nimet |
 | `GET` | `/api/v1/canva/table/upcoming` | Canva DataTable -muotoinen taulukko tulevista tapahtumista (Bulk Create / Autofill) |
 | `GET` | `/api/v1/canva/table/single/{id}` | 1-rivinen Canva DataTable yksittäisen tapahtuman esittelydialle |
+| `GET` | `/api/v1/maps` | Vuokralaisen karttanäkymät (vain Kirkon tapahtumat -lähde, `sieve-map`) |
+| `GET` | `/api/v1/maps/{slug}/{date}/{zoom}.svg` | Karttanäkymä SVG:nä päivän tapahtumilla (Canva-yhteensopiva) |
+| `GET` | `/api/v1/canva/table/maps` | Canva DataTable karttanäkymistä ja SVG-osoitteista |
 | `GET` | `/.well-known/tunnus-discovery`| Tunnus Service Discovery -rekisteröintimanifesti |
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja Katrina-yhteyden terveystarkistus |
+
+**Kartat:** Kirkon tapahtumat -vuokralaisen `source_config` voi sisältää `map_base_url` (oletus johdetaan `base_url`:sta: `…/api/v2/sieve` → `…/api/v2/sieve-map`) ja `map_tenant` (oletus: tokenin organisaatio). Sama bearer-token kuin tapahtumahaussa. MCP-työkalut: `list_map_views`, `get_map_svg`.
 
 ---
 

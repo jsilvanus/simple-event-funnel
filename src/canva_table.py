@@ -97,3 +97,25 @@ def build_single_event_table(event: EventDetail) -> CanvaDataTable:
     ]
 
     return CanvaDataTable(columns=columns, rows=[CanvaRow(values=row_values)])
+
+
+def build_map_views_table(views: List[dict], svg_url_for) -> CanvaDataTable:
+    """
+    Builds a Canva DataTable of saved map views, one row per view.
+    `svg_url_for(slug)` returns the SiEvE URL of that view's SVG for the requested date and zoom.
+    """
+    columns = [
+        CanvaColumn(name="karttanimi", type="string"),
+        CanvaColumn(name="tunniste", type="string"),
+        CanvaColumn(name="kartta_svg_url", type="string"),
+    ]
+    rows = [
+        CanvaRow(values=[
+            CanvaCellValue(type="string", value=str(v.get("title") or v.get("slug") or "")),
+            CanvaCellValue(type="string", value=str(v.get("slug") or "")),
+            CanvaCellValue(type="string", value=svg_url_for(str(v.get("slug") or ""))),
+        ])
+        for v in views
+        if isinstance(v, dict) and v.get("slug")
+    ]
+    return CanvaDataTable(columns=columns, rows=rows)
