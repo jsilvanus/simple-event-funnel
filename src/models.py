@@ -241,6 +241,11 @@ class TenantPublicInfo(BaseModel):
     public_url: Optional[str] = None
 
 
+class MyTenantInfo(TenantPublicInfo):
+    parish: str = Field(description="Parish slug used in Tunnus groups (parish/<parish>/...)")
+    supports_maps: bool = False
+
+
 class TenantCreateRequest(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$", description="Unique tenant slug (lowercase alphanumeric, - or _)")
     name: str = Field(..., min_length=1, max_length=200)

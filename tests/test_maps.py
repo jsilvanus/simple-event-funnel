@@ -81,6 +81,9 @@ def test_map_endpoints_mcp_and_canva(monkeypatch):
             })
             assert r.status_code == 201
 
+            r = await c.get("/api/v1/maps/tenants")
+            assert r.json() == {"tenants": [{"id": "kt", "name": "KT", "parish": "kt"}]}
+
             r = await c.get("/api/v1/maps?tenant=kt")
             assert r.status_code == 200
             assert r.json()["views"][0]["svg_url_template"] == "/api/v1/maps/keskusta/{date}/{zoom}.svg?tenant=kt"
