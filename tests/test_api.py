@@ -22,6 +22,9 @@ def test_health_endpoint():
             assert "status" in data
             assert "katrina_upstream" in data
             assert "cache_status" in data
+            # Upstream sync is per-tenant: it must never be the reason the service is degraded.
+            assert data["status"] in ("healthy", "degraded")
+            assert data["katrina_upstream"]["state"] in ("ok", "failing", "not_configured", "mock")
     asyncio.run(_run())
 
 

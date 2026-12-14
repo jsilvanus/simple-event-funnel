@@ -531,9 +531,22 @@ async def get_health_status(tenant_cfg: TenantConfig = Depends(resolve_tenant)):
     sync_status = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
     tenants = await db_manager.list_tenants()
 
+    # Service-level status covers only this service's own storage. Upstream sync
+    # (Katrina) is a per-tenant setting, so its failure is reported in
+    # katrina_upstream.state and never degrades the whole service.
     status_str = "healthy"
-    if not k_health.get("reachable", True) and not k_health.get("mock_mode", False):
+    if sync_status.get("backend") == "postgresql" and not sync_status.get("connected", False):
         status_str = "degraded"
+
+    configured = bool(k_health.get("configured", True))
+    if k_health.get("mock_mode"):
+        upstream_state = "mock"
+    elif not configured:
+        upstream_state = "not_configured"
+    elif not k_health.get("reachable", True) or sync_status.get("status") in ("degraded", "error"):
+        upstream_state = "failing"
+    else:
+        upstream_state = "ok"
 
     return HealthStatus(
         status=status_str,
@@ -541,6 +554,9 @@ async def get_health_status(tenant_cfg: TenantConfig = Depends(resolve_tenant)):
             reachable=k_health.get("reachable", True),
             response_time_ms=15.0 if k_health.get("mock_mode") else 85.0,
             last_successful_sync=k_health.get("last_successful_sync"),
+            configured=configured,
+            state=upstream_state,
+            last_error=k_health.get("last_error") or sync_status.get("error"),
         ),
         cache_status=CacheStatus(
             backend=sync_status.get("backend", "in-memory"),
