@@ -31,6 +31,8 @@ Palvelu tarjoaa:
 | `GET` | `/api/v1/venues` | Seurakunnan tilat, osoitteet ja julkiset nimet |
 | `GET` | `/api/v1/canva/table/upcoming` | Canva DataTable -muotoinen taulukko tulevista tapahtumista (Bulk Create / Autofill) |
 | `GET` | `/api/v1/canva/table/single/{id}` | 1-rivinen Canva DataTable yksittäisen tapahtuman esittelydialle |
+| `GET` | `/api/v1/tenants/mine` | Vuokralaiset, joihin kutsujan token oikeuttaa (Tunnus-käyttäjätokenilla `parish/<seurakunta>/...`-ryhmien mukaan) |
+| `GET` | `/api/v1/maps/tenants` | Sama, vain karttatukevat: `{tenants: [{id, name, parish}]}` |
 | `GET` | `/api/v1/maps` | Vuokralaisen karttanäkymät (vain Kirkon tapahtumat -lähde, `sieve-map`) |
 | `GET` | `/api/v1/maps/{slug}/{date}/{zoom}.svg` | Karttanäkymä SVG:nä päivän tapahtumilla (Canva-yhteensopiva) |
 | `GET` | `/api/v1/canva/table/maps` | Canva DataTable karttanäkymistä ja SVG-osoitteista |
@@ -38,6 +40,8 @@ Palvelu tarjoaa:
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja Katrina-yhteyden terveystarkistus |
 
 **Kartat:** Kirkon tapahtumat -vuokralaisen `source_config` voi sisältää `map_base_url` (oletus johdetaan `base_url`:sta: `…/api/v2/sieve` → `…/api/v2/sieve-map`) ja `map_tenant` (oletus: tokenin organisaatio). Sama bearer-token kuin tapahtumahaussa. SVG-välimuisti: TTL 1 vrk viimeisestä käytöstä (`MAP_SVG_IDLE_TTL_SECONDS`); tämän päivän ja tulevien päivien kartat vanhenevat lisäksi 15 min haun jälkeen (`MAP_SVG_FRESH_SECONDS`); enintään 64 Mt (`MAP_SVG_CACHE_MAX_BYTES`), vastauksessa `X-Sieve-Cache: hit|miss`. MCP-työkalut: `list_map_views`, `get_map_svg`. Discovery: capability `maps` ja `metadata.maps` (reitit + näkymät per vuokralainen). `GET /api/v1/maps?date=YYYY-MM-DD` lisää näkymiin `event_count`, kun ylävirta sen palauttaa.
+
+**Tunnus-käyttäjätokenit:** `auth_mode: tunnus` hyväksyy edelleen palvelutokenit (`events:read` -scope, kaikki vuokralaiset). Käyttäjätokenilla, jossa on `groups`-claim, pääsy vaatii ryhmän `parish/<seurakunta>` tai `parish/<seurakunta>/...`; seurakunta on `source_config.parish` (oletus vuokralaisen id). Ei sopivaa ryhmää: 404; ei ryhmiä eikä palvelu-scopea: 401.
 
 ---
 

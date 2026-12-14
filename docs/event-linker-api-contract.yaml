@@ -226,6 +226,41 @@ paths:
               schema:
                 $ref: '#/components/schemas/CanvaDataTableResponse'
 
+  /api/v1/tenants/mine:
+    get:
+      tags:
+        - Tenants
+      summary: Vuokralaiset, joihin kutsujan bearer-token oikeuttaa
+      description: |
+        Avoimet vuokralaiset sekä suojatut, joiden todennus token läpäisee. Tunnus-käyttäjätokenilla
+        (groups-claim, ei `events:read`-scopea) pääsy vaatii ryhmän `parish/<seurakunta>/...`
+        (seurakunta = `source_config.parish`, oletus vuokralaisen id). Palvelutokenit näkevät kaikki.
+        Samoilla säännöillä muut reitit palauttavat 404 (ei jäsenyyttä) tai 401 (ei ryhmiä).
+      operationId: listMyTenants
+      responses:
+        '200':
+          description: Vuokralaiset (TenantPublicInfo + parish, supports_maps)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+
+  /api/v1/maps/tenants:
+    get:
+      tags:
+        - Maps
+      summary: Kuten /tenants/mine, vain karttatukevat vuokralaiset
+      operationId: listMyMapTenants
+      responses:
+        '200':
+          description: "{ tenants: [{ id, name, parish }] }"
+          content:
+            application/json:
+              schema:
+                type: object
+
   /api/v1/maps:
     get:
       tags:

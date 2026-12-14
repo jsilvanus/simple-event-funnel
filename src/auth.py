@@ -95,6 +95,22 @@ async def verify_tunnus_jwt(
     return claims
 
 
+def tenant_parish(tenant: TenantConfig) -> str:
+    """Parish slug used in Tunnus groups (parish/<parish>/...): source_config.parish, default the tenant id."""
+    value = (tenant.source_config or {}).get("parish")
+    return str(value).strip().strip("/") if isinstance(value, str) and value.strip() else tenant.id
+
+
+def groups_allow_parish(groups: List[str], parish: str) -> bool:
+    """True when a Tunnus group is `parish/<parish>` or below it (a leading slash is tolerated)."""
+    prefix = f"parish/{parish}"
+    for g in groups:
+        norm = g.strip().lstrip("/")
+        if norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    return False
+
+
 async def verify_tenant_request_auth(tenant: TenantConfig, bearer_token: Optional[str]) -> None:
     """Enforces per-tenant authentication when tenant.auth_mode is 'bearer' or 'tunnus'."""
     if tenant.auth_mode == "none":
@@ -121,7 +137,7 @@ async def verify_tenant_request_auth(tenant: TenantConfig, bearer_token: Optiona
         issuer = (tenant.tunnus_issuer or DEFAULT_TUNNUS_ISSUER).strip().rstrip("/")
         audience = (tenant.tunnus_audience or DEFAULT_TUNNUS_AUDIENCE).strip() or None
         try:
-            await verify_tunnus_jwt(bearer_token, issuer=issuer, audience=audience)
+            claims = await verify_tunnus_jwt(bearer_token, issuer=issuer, audience=audience, required_scope="")
         except Exception as exc:
             logger.warning("Tunnus JWT validation failed for tenant=%s: %s", tenant.id, exc)
             raise HTTPException(
@@ -129,6 +145,23 @@ async def verify_tenant_request_auth(tenant: TenantConfig, bearer_token: Optiona
                 detail="Invalid or expired Tunnus bearer token.",
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
+
+        # Service tokens (client_credentials) carry the events:read service scope and see every tenant.
+        raw_scope = claims.get("scope", "")
+        scopes = raw_scope.split() if isinstance(raw_scope, str) else list(raw_scope or [])
+        if "events:read" in scopes:
+            return
+        # User tokens are scoped to the parishes in their Tunnus groups (parish/<parish>/...).
+        groups = _extract_groups(claims)
+        if not groups:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired Tunnus bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not groups_allow_parish(groups, tenant_parish(tenant)):
+            # 404, not 403: do not reveal tenants the user has no part in.
+            raise HTTPException(status_code=404, detail=f"Tenant '{tenant.id}' not found or disabled.")
         return
 
     raise HTTPException(status_code=500, detail=f"Unsupported auth_mode: {tenant.auth_mode}")

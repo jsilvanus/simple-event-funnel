@@ -418,3 +418,55 @@ def test_admin_oidc_and_legacy_dual_auth(monkeypatch):
             assert ok_st.json()["user"]["email"] == "admin@riihimaenseurakunta.fi"
 
     asyncio.run(_run())
+
+
+def test_tunnus_user_token_scoped_by_parish_groups(monkeypatch):
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    public_jwk["kid"] = "k1"
+
+    async def fake_fetch_jwks(issuer: str):
+        return {"keys": [public_jwk]}
+
+    monkeypatch.setattr(auth_module, "_fetch_jwks", fake_fetch_jwks)
+    now = datetime.now(timezone.utc)
+
+    def tok(**extra):
+        claims = {"sub": "u1", "iss": "https://tunnus.example.fi", "aud": "simple-event-funnel",
+                  "scope": "openid profile", "exp": now + timedelta(minutes=10), **extra}
+        return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "k1"})
+
+    member = tok(groups=["parish/janakkala/sieve-read"])
+    other = tok(groups=["parish/hausjarvi/sieve-read"])
+    service = tok(scope="events:read")
+    nogroups = tok()
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            for tid in ("janakkala", "hausjarvi"):
+                r = await c.post("/api/v1/admin/tenants", json={
+                    "id": tid, "name": tid.title(), "base_url": "https://www.katrina.fi/x",
+                    "auth_mode": "tunnus", "tunnus_issuer": "https://tunnus.example.fi",
+                    "tunnus_audience": "simple-event-funnel", "mock_mode": "always"})
+                assert r.status_code == 201
+
+            def get(url, t):
+                return c.get(url, headers={"Authorization": f"Bearer {t}"})
+
+            assert (await get("/api/v1/events?tenant=janakkala", member)).status_code == 200
+            assert (await get("/api/v1/events?tenant=hausjarvi", member)).status_code == 404
+            assert (await get("/api/v1/events?tenant=janakkala", other)).status_code == 404
+            assert (await get("/api/v1/events?tenant=janakkala", nogroups)).status_code == 401
+            assert (await get("/api/v1/events?tenant=hausjarvi", service)).status_code == 200
+
+            mine = (await get("/api/v1/tenants/mine", member)).json()
+            assert [t["id"] for t in mine if t["auth_mode"] == "tunnus"] == ["janakkala"]
+            assert mine[0]["parish"] in ("janakkala", "riihimaki")
+            both = (await get("/api/v1/tenants/mine", service)).json()
+            assert {"janakkala", "hausjarvi"} <= {t["id"] for t in both}
+            anon = (await c.get("/api/v1/tenants/mine")).json()
+            assert all(t["auth_mode"] == "none" for t in anon)
+            # maps/tenants lists only map-capable tenants (these are Katrina tenants)
+            assert (await get("/api/v1/maps/tenants", member)).json() == {"tenants": []}
+
+    asyncio.run(_run())

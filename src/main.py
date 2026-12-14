@@ -30,6 +30,7 @@ from .models import (
     SyncResult,
     TenantConfig,
     TenantPublicInfo,
+    MyTenantInfo,
     TenantCreateRequest,
     TenantUpdateRequest,
     TenantAdminView,
@@ -39,7 +40,7 @@ from .katrina_client import mask_token, parse_katrina_base_url
 from .adapters import EventSourceAdapter, HELSINKI_TZ, MapsNotSupported, MapUpstreamError, create_adapter
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
-from .auth import verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
+from .auth import tenant_parish, verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
 from .root_page import render_root_page
 from .discovery import discovery_client
 from .mcp import (
@@ -345,6 +346,38 @@ async def list_public_tenants():
         for t in tenants
         if t.enabled
     ]
+
+
+async def _accessible_tenants(token: Optional[str]) -> List[MyTenantInfo]:
+    await db_manager.ensure_default_tenant()
+    result: List[MyTenantInfo] = []
+    for t in await db_manager.list_tenants():
+        if not t.enabled:
+            continue
+        try:
+            await verify_tenant_request_auth(t, token)
+        except HTTPException:
+            continue
+        result.append(MyTenantInfo(
+            id=t.id, name=t.name, source_type=t.source_type, is_default=t.is_default,
+            auth_mode=t.auth_mode, mcp_enabled=t.mcp_enabled, public_url=t.public_url,
+            parish=tenant_parish(t), supports_maps=get_event_adapter(t).supports_maps,
+        ))
+    return result
+
+
+@app.get("/api/v1/tenants/mine", response_model=List[MyTenantInfo], tags=["Tenants"])
+async def list_my_tenants(credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme)):
+    """Tenants the caller's bearer token may access: open tenants, plus protected ones whose auth the token passes
+    (for Tunnus user tokens, those whose parish matches a `parish/<parish>/...` group)."""
+    return await _accessible_tenants(credentials.credentials if credentials else None)
+
+
+@app.get("/api/v1/maps/tenants", tags=["Maps"])
+async def list_my_map_tenants(credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme)):
+    """Like /api/v1/tenants/mine, limited to tenants with map views: {tenants: [{id, name, parish}]}."""
+    mine = await _accessible_tenants(credentials.credentials if credentials else None)
+    return {"tenants": [{"id": t.id, "name": t.name, "parish": t.parish} for t in mine if t.supports_maps]}
 
 
 # --- Event Endpoints ---
