@@ -67,6 +67,18 @@ class RoomReservation(BaseModel):
     is_primary: bool = False
 
 
+UPSTREAM_LABELS: Dict[str, str] = {"katrina": "Katrina", "kirkon-tapahtumat": "Kirkon tapahtumat"}
+
+
+class EventSource(BaseModel):
+    """Where an event came from: the upstream system and the SiEvE tenant (parish) that serves it."""
+    id: str = Field(description="SiEvE tenant id")
+    upstream: str = Field(description="Upstream type: 'katrina' or 'kirkon-tapahtumat'")
+    upstream_label: str = Field(description="Display name of the upstream, e.g. 'Katrina'")
+    tenant: str = Field(description="SiEvE tenant id, same as id")
+    tenant_label: str = Field(description="Display name of the tenant, e.g. 'Riihimäki'")
+
+
 class EventSummary(BaseModel):
     id: str
     series_id: Optional[str] = None
@@ -80,6 +92,7 @@ class EventSummary(BaseModel):
     category: str
     categories: List[str] = []
     link_url: Optional[str] = None
+    source: Optional[EventSource] = None
 
 
 class EventDetail(EventSummary):

@@ -12,7 +12,9 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from .models import (
     PaginatedEventList,
     EventDetail,
+    EventSource,
     EventSummary,
+    UPSTREAM_LABELS,
     CategoryList,
     VenueList,
     VenueItem,
@@ -70,6 +72,22 @@ def invalidate_tenant_cache(tenant_id: str) -> None:
     _l1_timestamps.pop(tenant_id, None)
 
 
+def event_source_for(tenant: TenantConfig) -> EventSource:
+    """Source label parts for events served from this tenant, e.g. Katrina + Riihimäki."""
+    return EventSource(
+        id=tenant.id,
+        upstream=tenant.source_type,
+        upstream_label=UPSTREAM_LABELS.get(tenant.source_type, tenant.source_type),
+        tenant=tenant.id,
+        tenant_label=tenant.name,
+    )
+
+
+def discovery_sources(tenants: List[TenantConfig]) -> List[Dict[str, str]]:
+    """Every source SiEvE serves, advertised in discovery metadata.sources so clients can label events."""
+    return [event_source_for(t).model_dump() for t in tenants]
+
+
 async def build_discovery_registration_payload() -> Dict[str, Any]:
     """Builds the service payload for active Tunnus discovery registration."""
     default_t = await db_manager.get_default_tenant()
@@ -95,6 +113,7 @@ async def build_discovery_registration_payload() -> Dict[str, Any]:
             "sync_interval_seconds": 600,
             "default_tenant": default_t.id if default_t else "riihimaki",
             "tenants": [{"id": t.id, "name": t.name, "source_type": t.source_type, "is_default": t.is_default} for t in all_tenants],
+            "sources": discovery_sources(all_tenants),
             "mcp": {
                 "endpoint": "/mcp",
                 "protected_resource_metadata": "/.well-known/oauth-protected-resource",
@@ -351,6 +370,7 @@ async def list_events(
             category=e.category,
             categories=e.categories,
             link_url=e.link_url,
+            source=event_source_for(tenant_cfg),
         )
         for e in page_items
     ]
@@ -375,7 +395,7 @@ async def get_event_by_id(
     events = await get_all_normalized_events(tenant_cfg)
     for ev in events:
         if ev.id == id:
-            return ev
+            return ev.model_copy(update={"source": event_source_for(tenant_cfg)})
     raise HTTPException(status_code=404, detail=f"Event '{id}' not found.")
 
 
@@ -507,7 +527,8 @@ async def get_tunnus_discovery_manifest(tenant_cfg: TenantConfig = Depends(resol
             "database": "PostgreSQL 16",
             "sync_interval_seconds": 600,
             "default_tenant": tenant_cfg.id,
-            "tenants": [{"id": t.id, "name": t.name, "is_default": t.is_default} for t in all_tenants],
+            "tenants": [{"id": t.id, "name": t.name, "source_type": t.source_type, "is_default": t.is_default} for t in all_tenants],
+            "sources": discovery_sources(all_tenants),
             "mcp": {
                 "endpoint": "/mcp",
                 "protected_resource_metadata": "/.well-known/oauth-protected-resource",
