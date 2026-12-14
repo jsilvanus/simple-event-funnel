@@ -226,6 +226,7 @@ class KatrinaClient:
             "reachable": self._is_online,
             "last_successful_sync": self._last_successful_sync.isoformat() if self._last_successful_sync else None,
             "last_error": self._last_error,
+            "configured": self.is_configured,
             "mock_mode": use_mock_events(self.mock_mode, self.is_configured),
         }
 

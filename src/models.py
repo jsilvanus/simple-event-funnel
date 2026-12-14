@@ -161,6 +161,10 @@ class KatrinaUpstreamStatus(BaseModel):
     reachable: bool
     response_time_ms: Optional[float] = None
     last_successful_sync: Optional[str] = None
+    # Per-tenant detail only. Never feeds the service-level HealthStatus.status.
+    configured: Optional[bool] = None
+    state: Optional[Literal["ok", "failing", "not_configured", "mock"]] = None
+    last_error: Optional[str] = None
 
 
 class CacheStatus(BaseModel):
