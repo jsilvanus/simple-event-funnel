@@ -64,7 +64,7 @@ def test_fetch_map_svg_resolves_tenant_and_sends_bearer(monkeypatch):
 
 
 def test_map_endpoints_mcp_and_canva(monkeypatch):
-    async def fake_list(self):
+    async def fake_list(self, day=None):
         return json.loads(json.dumps(VIEWS))
 
     async def fake_svg(self, slug, day, zoom, width=None, height=None):
@@ -119,5 +119,28 @@ def test_katrina_tenant_has_no_maps():
             await db_manager.ensure_default_tenant()
             r = await c.get("/api/v1/maps")
             assert r.status_code == 404
+
+    asyncio.run(_run())
+
+
+def test_discovery_advertises_maps_capability_and_views(monkeypatch):
+    from src.main import build_discovery_registration_payload
+
+    async def fake_list(self, day=None):
+        return {"views": [{"slug": "keskusta", "title": "Keskusta", "bounds": None, "event_count": 3, "filters": {"x": 1}}]}
+
+    monkeypatch.setattr(KirkonTapahtumatAdapter, "list_map_views", fake_list)
+
+    async def _run():
+        await db_manager.ensure_default_tenant()
+        payload = await build_discovery_registration_payload()
+        assert "maps" not in payload["capabilities"]  # Katrina only
+        await db_manager.upsert_tenant(_tenant(mock_mode="always"))
+        payload = await build_discovery_registration_payload()
+        assert "maps" in payload["capabilities"]
+        maps = payload["metadata"]["maps"]
+        assert "/api/v1/maps" in maps["endpoints"]
+        assert maps["tenants"] == [{"tenant": "kt", "name": "KT", "views": [
+            {"slug": "keskusta", "title": "Keskusta", "bounds": None, "event_count": 3}]}]
 
     asyncio.run(_run())

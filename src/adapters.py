@@ -43,8 +43,8 @@ class EventSourceAdapter(ABC):
 
     supports_maps: bool = False
 
-    async def list_map_views(self) -> Dict[str, Any]:
-        """Lists saved map views (only for sources that offer maps)."""
+    async def list_map_views(self, day: Optional[str] = None) -> Dict[str, Any]:
+        """Lists saved map views (only for sources that offer maps). `day` asks for per-view event_count on that date."""
         raise MapsNotSupported(self.source_type)
 
     async def fetch_map_svg(self, slug: str, day: str, zoom: int, width: Optional[int] = None, height: Optional[int] = None) -> Tuple[bytes, Dict[str, str]]:
@@ -207,10 +207,10 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
             raise MapUpstreamError(res.status_code, detail)
         return res
 
-    async def list_map_views(self) -> Dict[str, Any]:
+    async def list_map_views(self, day: Optional[str] = None) -> Dict[str, Any]:
         seg = self._map_tenant_segment()
         url = f"{self._map_base_url()}/{seg}" if seg else self._map_base_url()
-        res = await self._map_get(url)
+        res = await self._map_get(url, params={"date": day} if day else None)
         data = res.json()
         if not isinstance(data, dict):
             raise MapUpstreamError(502, "Unexpected map list payload")

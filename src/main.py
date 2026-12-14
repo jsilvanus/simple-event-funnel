@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 from pathlib import Path as FilePath
 from contextlib import asynccontextmanager
@@ -89,10 +90,35 @@ def discovery_sources(tenants: List[TenantConfig]) -> List[Dict[str, str]]:
     return [event_source_for(t).model_dump() for t in tenants]
 
 
+MAP_ENDPOINTS = ["/api/v1/maps", "/api/v1/maps/{slug}/{date}/{zoom}.svg", "/api/v1/canva/table/maps"]
+
+
+def map_capable_tenants(tenants: List[TenantConfig]) -> List[TenantConfig]:
+    return [t for t in tenants if get_event_adapter(t).supports_maps]
+
+
+async def discovery_map_views(tenants: List[TenantConfig]) -> List[Dict[str, Any]]:
+    """Map views per map-capable tenant for discovery metadata. Best effort: an unreachable upstream just omits its views."""
+    out: List[Dict[str, Any]] = []
+    for t in map_capable_tenants(tenants):
+        views: List[Dict[str, Any]] = []
+        try:
+            data = await asyncio.wait_for(get_event_adapter(t).list_map_views(), timeout=5.0)
+            views = [
+                {k: v[k] for k in ("slug", "title", "bounds", "event_count") if k in v}
+                for v in data.get("views", []) if isinstance(v, dict) and v.get("slug")
+            ]
+        except Exception as exc:
+            logger.warning("Map views unavailable for discovery (tenant=%s): %s", t.id, exc)
+        out.append({"tenant": t.id, "name": t.name, "views": views})
+    return out
+
+
 async def build_discovery_registration_payload() -> Dict[str, Any]:
     """Builds the service payload for active Tunnus discovery registration."""
     default_t = await db_manager.get_default_tenant()
     all_tenants = [t for t in await db_manager.list_tenants() if t.enabled]
+    map_tenants = map_capable_tenants(all_tenants)
     endpoint_url = (
         (default_t.public_url if default_t and default_t.public_url else None)
         or os.getenv("PUBLIC_URL", os.getenv("BASE_URL", "https://events.riihimaenseurakunta.fi"))
@@ -107,7 +133,8 @@ async def build_discovery_registration_payload() -> Dict[str, Any]:
             "audience": os.getenv("TUNNUS_AUDIENCE", "simple-event-funnel"),
             "scopes": ["events:read", "canva:connector"],
         },
-        "capabilities": ["events", "calendar", "canva_connector", "slide_snippets", "multi_tenant", "mcp"],
+        "capabilities": ["events", "calendar", "canva_connector", "slide_snippets", "multi_tenant", "mcp"]
+        + (["maps"] if map_tenants else []),
         "metadata": {
             "provider": "SiEvE (Katrina / Kirkon tapahtumat)",
             "database": "PostgreSQL 16",
@@ -115,6 +142,7 @@ async def build_discovery_registration_payload() -> Dict[str, Any]:
             "default_tenant": default_t.id if default_t else "riihimaki",
             "tenants": [{"id": t.id, "name": t.name, "source_type": t.source_type, "is_default": t.is_default} for t in all_tenants],
             "sources": discovery_sources(all_tenants),
+            **({"maps": {"endpoints": MAP_ENDPOINTS, "tenants": await discovery_map_views(all_tenants)}} if map_tenants else {}),
             "mcp": {
                 "endpoint": "/mcp",
                 "protected_resource_metadata": "/.well-known/oauth-protected-resource",
@@ -525,17 +553,21 @@ def _map_http_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=status, detail=detail)
 
 
-async def fetch_map_views(tenant: TenantConfig) -> Dict[str, Any]:
+async def fetch_map_views(tenant: TenantConfig, day: Optional[str] = None) -> Dict[str, Any]:
     try:
-        return await get_event_adapter(tenant).list_map_views()
+        return await get_event_adapter(tenant).list_map_views(day)
     except (MapsNotSupported, MapUpstreamError) as exc:
         raise _map_http_error(exc)
 
 
 @app.get("/api/v1/maps", tags=["Maps"])
-async def list_map_views(tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant)):
-    """Saved map views of the tenant (Kirkon tapahtumat sieve-map); svg_url_template points at this service."""
-    data = await fetch_map_views(tenant_cfg)
+async def list_map_views(
+    map_date: Optional[date] = Query(None, alias="date", description="Ask for event_count per view on this date (YYYY-MM-DD)"),
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+):
+    """Saved map views of the tenant (Kirkon tapahtumat sieve-map); svg_url_template points at this service.
+    With ?date=, each view carries `event_count` when the upstream supplies it."""
+    data = await fetch_map_views(tenant_cfg, map_date.isoformat() if map_date else None)
     for view in data.get("views", []):
         view["svg_url_template"] = (
             f"/api/v1/maps/{view.get('slug')}/{{date}}/{{zoom}}.svg?tenant={tenant_cfg.id}"

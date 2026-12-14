@@ -236,6 +236,13 @@ paths:
         Jokaiselle näkymälle lisätään `svg_url_template`, joka osoittaa tähän palveluun.
         Lähteille ilman karttatukea (esim. Katrina) palautetaan 404.
       operationId: listMapViews
+      parameters:
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+          description: |
+            Päivä (YYYY-MM-DD). Annettaessa välitetään ylävirtaan ja kukin näkymä sisältää
+            `event_count` (tapahtumien määrä näkymässä sinä päivänä), kun ylävirta sen toimittaa.
       responses:
         '200':
           description: Karttanäkymät
@@ -742,6 +749,12 @@ components:
                   example:
                     - "/api/v1/canva/table/upcoming"
                     - "/api/v1/canva/table/single/{id}"
+                maps:
+                  type: object
+                  description: |
+                    Mukana vain kun vähintään yksi vuokralainen tukee karttoja (capability `maps`).
+                    `endpoints`: karttareitit; `tenants[]`: { tenant, name, views[] } jossa
+                    view = { slug, title, bounds, event_count? }.
 
     HealthStatus:
       type: object
