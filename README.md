@@ -37,7 +37,7 @@ Palvelu tarjoaa:
 | `GET` | `/.well-known/tunnus-discovery`| Tunnus Service Discovery -rekisteröintimanifesti |
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja Katrina-yhteyden terveystarkistus |
 
-**Kartat:** Kirkon tapahtumat -vuokralaisen `source_config` voi sisältää `map_base_url` (oletus johdetaan `base_url`:sta: `…/api/v2/sieve` → `…/api/v2/sieve-map`) ja `map_tenant` (oletus: tokenin organisaatio). Sama bearer-token kuin tapahtumahaussa. MCP-työkalut: `list_map_views`, `get_map_svg`.
+**Kartat:** Kirkon tapahtumat -vuokralaisen `source_config` voi sisältää `map_base_url` (oletus johdetaan `base_url`:sta: `…/api/v2/sieve` → `…/api/v2/sieve-map`) ja `map_tenant` (oletus: tokenin organisaatio). Sama bearer-token kuin tapahtumahaussa. MCP-työkalut: `list_map_views`, `get_map_svg`. Discovery: capability `maps` ja `metadata.maps` (reitit + näkymät per vuokralainen). `GET /api/v1/maps?date=YYYY-MM-DD` lisää näkymiin `event_count`, kun ylävirta sen palauttaa.
 
 ---
 
