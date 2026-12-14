@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .katrina_client import KatrinaClient, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
+from .katrina_client import KatrinaClient, redact_error, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
 from .models import EventDetail, RoomReservation, SlideSnippets, TenantConfig
 from .normalizer import clean_html_text, format_date_display, format_time_display, normalize_event
 
@@ -184,7 +184,7 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
             return normalized, items
         except Exception as exc:
             self._is_online = False
-            self._last_error = str(exc)
+            self._last_error = redact_error(exc)
             logger.error("Error fetching kirkon-tapahtumat for tenant=%s: %s", self.tenant_id, exc)
             if self.mock_mode == "auto" and mock_events_enabled():
                 events = self._generate_mock_events()
@@ -270,7 +270,7 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
                 "main_groups": [],
                 "sample_events": [],
                 "response_time_ms": elapsed_ms,
-                "error": str(exc),
+                "error": redact_error(exc),
             }
 
     def get_health(self) -> Dict[str, Any]:
