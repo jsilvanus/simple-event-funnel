@@ -23,6 +23,14 @@ def mock_events_enabled() -> bool:
 def use_mock_events(mode: str, configured: bool) -> bool:
     return mock_events_enabled() and (mode == "always" or (mode == "auto" and not configured))
 
+_TUNNUS_RE = re.compile(r"(tunnus=)[^&\s'\"]+")
+
+
+def redact_error(text: str) -> str:
+    """Hides the Katrina tunnus token that httpx puts into error URLs."""
+    return _TUNNUS_RE.sub(r"\1***", str(text))
+
+
 _KATRINA_URL_RE = re.compile(r"/data/([^/]+)/([^/]+)/lehteen/?$")
 
 
@@ -128,7 +136,7 @@ class KatrinaClient:
 
         except Exception as exc:
             self._is_online = False
-            self._last_error = str(exc)
+            self._last_error = redact_error(exc)
             logger.error("Error communicating with Katrina ERP for tenant=%s: %s", self.tenant_id, exc)
             if self.mock_mode == "auto" and mock_events_enabled():
                 logger.warning("Falling back to simulated events due to Katrina error for tenant=%s", self.tenant_id)
@@ -218,7 +226,7 @@ class KatrinaClient:
                 "main_groups": [],
                 "sample_events": [],
                 "response_time_ms": elapsed_ms,
-                "error": str(exc),
+                "error": redact_error(exc),
             }
 
     def get_health(self) -> Dict[str, Any]:
