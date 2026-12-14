@@ -9,7 +9,9 @@ def test_root_links_to_admin():
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             res = await client.get("/")
             assert res.status_code == 200
-            assert "./admin" in res.text
+            assert "Kirjaudu Tunnuksella" in res.text or "sso-login-btn" in res.text
+            assert "./admin" not in res.text
+            assert 'id="link-admin"' in res.text
     asyncio.run(_run())
 
 

@@ -37,6 +37,7 @@ from .adapters import EventSourceAdapter, create_adapter
 from .canva_table import build_upcoming_events_table, build_single_event_table
 from .database import db_manager
 from .auth import verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
+from .root_page import render_root_page
 from .discovery import discovery_client
 from .mcp import (
     is_platform_mcp_enabled,
@@ -595,33 +596,8 @@ async def get_health_status(tenant_cfg: TenantConfig = Depends(resolve_tenant)):
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def serve_root():
-    """Root landing page linking to the Admin UI and API docs."""
-    return HTMLResponse(
-        content="""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SiEvE — simple-event-funnel</title>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 3rem auto; max-width: 600px; padding: 0 1rem; line-height: 1.6; color: #1f2328; }
-    a { color: #0b57d0; font-weight: 600; }
-    ul { padding-left: 1.25rem; }
-    li { margin-bottom: 0.5rem; }
-  </style>
-</head>
-<body>
-  <h1>SiEvE (simple-event-funnel)</h1>
-  <p>Multi-tenant event funnel for Katrina and Kirkon tapahtumat.</p>
-  <ul>
-    <li><a href="./admin">Admin UI (/admin)</a></li>
-    <li><a href="./docs">API Docs (/docs)</a></li>
-    <li><a href="./health">Health Check (/health)</a></li>
-    <li><a href="./api/v1/tenants">Public Tenants (/api/v1/tenants)</a></li>
-  </ul>
-</body>
-</html>"""
-    )
+    """Root landing page: Tunnus SSO sign-in that leads into the Admin UI."""
+    return HTMLResponse(content=render_root_page(get_admin_oidc_config()))
 
 
 @app.get("/admin", response_class=HTMLResponse, tags=["Admin UI"], include_in_schema=False)
