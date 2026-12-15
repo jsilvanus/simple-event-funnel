@@ -893,6 +893,59 @@
           </div>
         </fieldset>
 
+        <fieldset id="maps-fieldset">
+          <legend>Map Views (sieve-map, optional)</legend>
+          <span class="hint">Independent of the event source above. Map views are served only when enabled.</span>
+          <div class="checkbox-row">
+            <input type="checkbox" id="f-maps-enabled" name="maps_enabled">
+            <label for="f-maps-enabled">Enable map views for this tenant</label>
+          </div>
+          <div class="field">
+            <label for="f-maps-base-url">Map API base URL</label>
+            <input
+              type="text"
+              id="f-maps-base-url"
+              name="maps_base_url"
+              placeholder="https://kirkontapahtumat.fi/api/v2/sieve-map"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="f-maps-base-url-hint"
+            >
+            <span id="f-maps-base-url-hint" class="hint">sieve-map API base, without the tenant segment.</span>
+          </div>
+          <div class="field">
+            <label for="f-maps-bearer-token">Map API Bearer Token</label>
+            <div class="password-row">
+              <input
+                type="password"
+                id="f-maps-bearer-token"
+                name="maps_bearer_token"
+                autocomplete="new-password"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                aria-describedby="f-maps-bearer-token-hint"
+              >
+              <button type="button" id="toggle-f-maps-bearer" aria-pressed="false" aria-label="Show map API bearer token">Show</button>
+            </div>
+            <span id="f-maps-bearer-token-hint" class="hint">Sent as <span class="mono">Authorization: Bearer &lt;token&gt;</span>. Leave blank when editing to keep existing.</span>
+          </div>
+          <div class="field">
+            <label for="f-maps-tenant">Upstream tenant (optional)</label>
+            <input
+              type="text"
+              id="f-maps-tenant"
+              name="maps_tenant"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="f-maps-tenant-hint"
+            >
+            <span id="f-maps-tenant-hint" class="hint">Tenant id, domain or name in the sieve-map API. Empty = the token's organisation.</span>
+          </div>
+        </fieldset>
+
         <div class="checkbox-row">
           <input type="checkbox" id="f-mcp-enabled" name="mcp_enabled" checked>
           <label for="f-mcp-enabled">Enable public per-tenant MCP (<span class="mono">/&lt;tenant&gt;/mcp</span>)</label>
@@ -1011,6 +1064,11 @@
       const authTunnusFields = document.getElementById("auth-tunnus-fields");
       const toggleFBearerKeyBtn = document.getElementById("toggle-f-bearer-key");
       const fMcpEnabled = document.getElementById("f-mcp-enabled");
+      const fMapsEnabled = document.getElementById("f-maps-enabled");
+      const fMapsBaseUrl = document.getElementById("f-maps-base-url");
+      const fMapsBearerToken = document.getElementById("f-maps-bearer-token");
+      const toggleFMapsBearerBtn = document.getElementById("toggle-f-maps-bearer");
+      const fMapsTenant = document.getElementById("f-maps-tenant");
       const fEnabled = document.getElementById("f-enabled");
       const fIsDefault = document.getElementById("f-is-default");
       const toggleFTunnusBtn = document.getElementById("toggle-f-tunnus");
@@ -1122,6 +1180,7 @@
       bindPasswordToggle(toggleFTunnusBtn, fTunnus, "Show Katrina token", "Hide Katrina token");
       bindPasswordToggle(toggleFBearerKeyBtn, fApiBearerKey, "Show bearer key", "Hide bearer key");
       bindPasswordToggle(toggleFKtBearerBtn, fKtBearerToken, "Show upstream bearer token", "Hide upstream bearer token");
+      bindPasswordToggle(toggleFMapsBearerBtn, fMapsBearerToken, "Show map API bearer token", "Hide map API bearer token");
 
       function getSelectedAuthMode() {
         const checked = tenantForm.querySelector('input[name="auth_mode"]:checked');
@@ -1333,6 +1392,11 @@
         fKtOrgId.value = "";
         fKtBearerToken.value = "";
         fSourceConfig.value = "{}";
+        fMapsEnabled.checked = false;
+        fMapsBaseUrl.value = "";
+        fMapsBearerToken.value = "";
+        fMapsBearerToken.placeholder = "";
+        fMapsTenant.value = "";
         syncSourceTypeVisibility();
         fEventsEndpoint.value = "lehteen.php";
         fGroupsEndpoint.value = "paaryhmat.php";
@@ -1376,6 +1440,12 @@
         fPaaryhma.value = t.paaryhma || "";
         fMockMode.value = t.mock_mode || "auto";
         fPublicUrl.value = t.public_url || "";
+        const maps = t.maps || {};
+        fMapsEnabled.checked = !!maps.enabled;
+        fMapsBaseUrl.value = maps.base_url || "";
+        fMapsBearerToken.value = "";
+        fMapsBearerToken.placeholder = maps.has_bearer_token ? `${maps.bearer_token_masked || "••••"} (saved)` : "";
+        fMapsTenant.value = maps.tenant || "";
         const authMode = t.auth_mode || "none";
         const authRadio = tenantForm.querySelector(`input[name="auth_mode"][value="${authMode}"]`);
         if (authRadio) authRadio.checked = true;
@@ -1460,6 +1530,12 @@
               enabled: fEnabled.checked,
               is_default: fIsDefault.checked,
               public_url: fPublicUrl.value.trim() || null,
+              maps: {
+                enabled: fMapsEnabled.checked,
+                base_url: fMapsBaseUrl.value.trim(),
+                bearer_token: fMapsBearerToken.value.trim(),
+                tenant: fMapsTenant.value.trim(),
+              },
             };
             await apiFetch("/tenants", { method: "POST", body: JSON.stringify(payload) });
             setStatus(`Created tenant '${payload.id}'.`, "success");
@@ -1482,6 +1558,12 @@
               enabled: fEnabled.checked,
               is_default: fIsDefault.checked,
               public_url: fPublicUrl.value.trim(),
+              maps: {
+                enabled: fMapsEnabled.checked,
+                base_url: fMapsBaseUrl.value.trim(),
+                bearer_token: fMapsBearerToken.value.trim(),
+                tenant: fMapsTenant.value.trim(),
+              },
             };
             if (fTunnus.value !== "") {
               payload.tunnus = fTunnus.value;

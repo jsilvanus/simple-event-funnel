@@ -6,9 +6,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
-from urllib.parse import quote
 
 from .katrina_client import KatrinaClient, redact_error, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
+from .maps import MapsNotSupported, MapUpstreamError  # noqa: F401  (re-exported for existing imports)
 from .models import EventDetail, RoomReservation, SlideSnippets, TenantConfig
 from .normalizer import clean_html_text, format_date_display, format_time_display, normalize_event
 
@@ -40,29 +40,6 @@ class EventSourceAdapter(ABC):
     @abstractmethod
     def matches_tenant(self, tenant: TenantConfig) -> bool:
         """Returns True if this adapter instance's config still matches the given TenantConfig."""
-
-    supports_maps: bool = False
-
-    async def list_map_views(self, day: Optional[str] = None) -> Dict[str, Any]:
-        """Lists saved map views (only for sources that offer maps). `day` asks for per-view event_count on that date."""
-        raise MapsNotSupported(self.source_type)
-
-    async def fetch_map_svg(self, slug: str, day: str, zoom: int, width: Optional[int] = None, height: Optional[int] = None) -> Tuple[bytes, Dict[str, str]]:
-        """Renders a saved map view as SVG; returns (svg_bytes, passthrough_headers)."""
-        raise MapsNotSupported(self.source_type)
-
-
-class MapsNotSupported(Exception):
-    """Raised when a tenant's event source has no map endpoint."""
-
-
-class MapUpstreamError(Exception):
-    """Upstream map endpoint answered with an error status."""
-
-    def __init__(self, status: int, detail: str):
-        super().__init__(detail)
-        self.status = status
-        self.detail = detail
 
 
 class KatrinaAdapter(EventSourceAdapter):
@@ -115,7 +92,6 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
     """
 
     source_type = "kirkon-tapahtumat"
-    supports_maps = True
 
     def __init__(self, tenant: TenantConfig):
         self.tenant_id = tenant.id
@@ -172,71 +148,6 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
                 if v is not None:
                     params[str(k)] = str(v)
         return params
-
-    def _map_base_url(self) -> str:
-        """Base of the sieve-map API: source_config.map_base_url, else derived from base_url."""
-        explicit = self.source_config.get("map_base_url")
-        if isinstance(explicit, str) and explicit.strip():
-            return explicit.strip().rstrip("/")
-        marker = "/api/v2"
-        idx = self.base_url.find(marker)
-        if idx >= 0:
-            return f"{self.base_url[: idx + len(marker)]}/sieve-map"
-        return f"{self.base_url}/sieve-map"
-
-    def _map_tenant_segment(self) -> str:
-        tenant = self.source_config.get("map_tenant")
-        return quote(str(tenant).strip(), safe="") if tenant is not None and str(tenant).strip() else ""
-
-    async def _map_get(self, url: str, params: Optional[Dict[str, Any]] = None, accept: str = "application/json") -> httpx.Response:
-        if not self.is_configured:
-            raise MapUpstreamError(503, "Kirkon tapahtumat source is not configured for this tenant.")
-        headers = self._request_headers()
-        headers["Accept"] = accept
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                res = await client.get(url, headers=headers, params=params)
-        except httpx.HTTPError as exc:
-            raise MapUpstreamError(502, redact_error(exc))
-        if res.status_code >= 400:
-            detail = "Upstream map error"
-            try:
-                detail = str(res.json().get("error", detail))
-            except Exception:
-                pass
-            raise MapUpstreamError(res.status_code, detail)
-        return res
-
-    async def list_map_views(self, day: Optional[str] = None) -> Dict[str, Any]:
-        seg = self._map_tenant_segment()
-        url = f"{self._map_base_url()}/{seg}" if seg else self._map_base_url()
-        res = await self._map_get(url, params={"date": day} if day else None)
-        data = res.json()
-        if not isinstance(data, dict):
-            raise MapUpstreamError(502, "Unexpected map list payload")
-        return data
-
-    async def fetch_map_svg(self, slug: str, day: str, zoom: int, width: Optional[int] = None, height: Optional[int] = None) -> Tuple[bytes, Dict[str, str]]:
-        seg = self._map_tenant_segment()
-        if not seg:
-            # Upstream needs the tenant in the path; resolve it from the (token-scoped) list endpoint.
-            listing = await self.list_map_views()
-            tenant = listing.get("tenant") or {}
-            seg = quote(str(tenant.get("id", "")), safe="")
-            if not seg:
-                raise MapUpstreamError(502, "Upstream did not report a tenant id")
-        url = f"{self._map_base_url()}/{seg}/{quote(slug, safe='')}/{quote(day, safe='')}/{int(zoom)}.svg"
-        params: Dict[str, Any] = {}
-        if width:
-            params["w"] = width
-        if height:
-            params["h"] = height
-        res = await self._map_get(url, params=params, accept="image/svg+xml")
-        passthrough = {}
-        warning = res.headers.get("X-Sieve-Map-Warning")
-        if warning:
-            passthrough["X-Sieve-Map-Warning"] = warning
-        return res.content, passthrough
 
     async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
         if use_mock_events(self.mock_mode, self.is_configured):

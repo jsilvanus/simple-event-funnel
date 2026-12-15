@@ -18,7 +18,7 @@ from .auth import (
     map_groups_to_roles,
     verify_tenant_request_auth,
 )
-from .adapters import MapsNotSupported, MapUpstreamError
+from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .database import db_manager
 from .models import TenantConfig
 
@@ -166,13 +166,13 @@ def _all_public_tenant_tools() -> List[Dict[str, Any]]:
         },
         {
             "name": "list_map_views",
-            "description": "List saved map views (Kirkon tapahtumat sources only) with their SVG URL templates.",
+            "description": "List saved map views (tenants with maps enabled) with their SVG URL templates.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
         {
             "name": "get_map_svg",
-            "description": "Render a saved map view as a Canva-safe SVG with the day's events (Kirkon tapahtumat sources only).",
+            "description": "Render a saved map view as a Canva-safe SVG with the day's events (tenants with maps enabled).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -307,7 +307,7 @@ async def handle_mcp_request(
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        tools = _public_tenant_tools(scoped_tenant.source_type == "kirkon-tapahtumat") if scoped_tenant else _platform_superuser_tools()
+        tools = _public_tenant_tools(MapsClient(scoped_tenant).enabled) if scoped_tenant else _platform_superuser_tools()
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -459,10 +459,10 @@ async def _execute_tool(
         return _ok_result({"tenant": tenant_cfg.id, "venues": list(venues.values())})
 
     if name in ("list_map_views", "get_map_svg"):
-        adapter = get_client_fn(tenant_cfg)
+        maps = MapsClient(tenant_cfg)
         try:
             if name == "list_map_views":
-                data = await adapter.list_map_views()
+                data = await maps.list_map_views()
                 for view in data.get("views", []):
                     view["svg_url_template"] = f"/api/v1/maps/{view.get('slug')}/{{date}}/{{zoom}}.svg?tenant={tenant_cfg.id}"
                 return _ok_result({"tenant": tenant_cfg.id, **data})
@@ -475,7 +475,7 @@ async def _execute_tool(
                 return _err_result("Parameters 'date' (YYYY-MM-DD) and 'zoom' (6-17) must be valid.")
             if not re.fullmatch(r"[a-z0-9-]{1,80}", slug) or not 6 <= zoom <= 17:
                 return _err_result("Parameters 'slug' or 'zoom' are invalid.")
-            svg, headers = await adapter.fetch_map_svg(slug, day, zoom, args.get("width"), args.get("height"))
+            svg, headers = await maps.fetch_map_svg(slug, day, zoom, args.get("width"), args.get("height"))
             payload: Dict[str, Any] = {"tenant": tenant_cfg.id, "slug": slug, "date": day, "zoom": zoom, "svg": svg.decode("utf-8")}
             if headers.get("X-Sieve-Map-Warning"):
                 payload["warning"] = headers["X-Sieve-Map-Warning"]
