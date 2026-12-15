@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
+from pydantic import BaseModel, Field
 
 from .models import EventDetail, SlideSnippets
 from .normalizer import clean_html_text, format_date_display, format_time_display
@@ -220,3 +221,16 @@ def build_write_body(
     if info_url:
         body["info_url"] = {lang: info_url}
     return body
+
+
+class LinkedEventWrite(BaseModel):
+    """Request body for creating or updating an event on the tenant's Linked Events instance."""
+    name: str = Field(..., min_length=1, max_length=200)
+    start_time: datetime
+    end_time: Optional[datetime] = None
+    description: Optional[str] = Field(None, max_length=5000)
+    info_url: Optional[str] = Field(None, max_length=500, pattern=r"^https?://")
+    location_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9:_.-]{1,100}$")
+    keyword_ids: List[str] = Field(default_factory=list, max_length=20)
+    local_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_.-]{1,100}$",
+                                    description="Sieve-side id; used as data_source:local_id on create")

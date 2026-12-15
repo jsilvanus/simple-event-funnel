@@ -39,11 +39,12 @@ from .models import (
     MapsConfig,
 )
 from .katrina_client import mask_token, parse_katrina_base_url
-from .adapters import EventSourceAdapter, HELSINKI_TZ, create_adapter
+from .adapters import EventSourceAdapter, HELSINKI_TZ, LinkedEventsAdapter, create_adapter
+from .linked_events import LinkedEventWrite, LinkedEventsError
 from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
-from .auth import tenant_parish, verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
+from .auth import tenant_parish, verify_tenant_request_auth, verify_tenant_write_auth, authenticate_admin, get_admin_oidc_config
 from .root_page import render_root_page
 from .discovery import discovery_client
 from .mcp import (
@@ -640,6 +641,55 @@ async def fetch_map_views(tenant: TenantConfig, day: Optional[str] = None) -> Di
         return await MapsClient(tenant).list_map_views(day)
     except (MapsNotSupported, MapUpstreamError) as exc:
         raise _map_http_error(exc)
+
+
+async def resolve_write_tenant(
+    tenant_cfg: TenantConfig = Depends(resolve_tenant),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> TenantConfig:
+    """Resolves the tenant and enforces the Tunnus write permission for it."""
+    token = credentials.credentials if credentials else None
+    await verify_tenant_write_auth(tenant_cfg, token)
+    return tenant_cfg
+
+
+def _linked_events_adapter(tenant_cfg: TenantConfig) -> LinkedEventsAdapter:
+    adapter = get_event_adapter(tenant_cfg)
+    if not isinstance(adapter, LinkedEventsAdapter):
+        raise HTTPException(status_code=400, detail=f"Tenant '{tenant_cfg.id}' is not a linked-events tenant.")
+    return adapter
+
+
+_EVENT_ID_PATTERN = r"^[A-Za-z0-9:_.-]{1,200}$"
+
+
+@app.post("/api/v1/linked-events/events", tags=["Linked Events"], status_code=201)
+async def create_linked_event(
+    body: LinkedEventWrite,
+    tenant_cfg: TenantConfig = Depends(resolve_write_tenant),
+):
+    """Creates an event on the tenant's Linked Events instance, under the tenant's publisher."""
+    adapter = _linked_events_adapter(tenant_cfg)
+    try:
+        created = await adapter.create_upstream_event(adapter.prepare_body(body))
+    except LinkedEventsError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"id": created.get("id")}
+
+
+@app.put("/api/v1/linked-events/events/{event_id}", tags=["Linked Events"])
+async def update_linked_event(
+    body: LinkedEventWrite,
+    event_id: str = Path(..., pattern=_EVENT_ID_PATTERN),
+    tenant_cfg: TenantConfig = Depends(resolve_write_tenant),
+):
+    """Replaces an event on the tenant's Linked Events instance. event_id is the upstream id."""
+    adapter = _linked_events_adapter(tenant_cfg)
+    try:
+        updated = await adapter.update_upstream_event(event_id, adapter.prepare_body(body))
+    except LinkedEventsError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"id": updated.get("id", event_id)}
 
 
 @app.get("/api/v1/maps", tags=["Maps"])

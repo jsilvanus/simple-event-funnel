@@ -167,6 +167,55 @@ async def verify_tenant_request_auth(tenant: TenantConfig, bearer_token: Optiona
     raise HTTPException(status_code=500, detail=f"Unsupported auth_mode: {tenant.auth_mode}")
 
 
+WRITE_SCOPE = "events:write"
+WRITE_GROUP_SUFFIX = "sieve-write"
+
+
+def write_group_for(parish: str) -> str:
+    """Tunnus group that allows writing events for a parish, e.g. parish/riihimaki/sieve-write."""
+    return f"parish/{parish}/{WRITE_GROUP_SUFFIX}"
+
+
+async def verify_tenant_write_auth(tenant: TenantConfig, bearer_token: Optional[str]) -> None:
+    """
+    Writes need Tunnus auth. A service token needs the events:write scope.
+    A user token needs the parish's write group (parish/<parish>/sieve-write).
+    Users outside the parish get 404, like reads; users inside without the group get 403.
+    """
+    if tenant.auth_mode != "tunnus":
+        raise HTTPException(status_code=403, detail="Writes require Tunnus auth on this tenant.")
+    if not bearer_token:
+        raise HTTPException(
+            status_code=401,
+            detail=f"Authentication required to write for tenant '{tenant.id}'.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    issuer = (tenant.tunnus_issuer or DEFAULT_TUNNUS_ISSUER).strip().rstrip("/")
+    audience = (tenant.tunnus_audience or DEFAULT_TUNNUS_AUDIENCE).strip() or None
+    try:
+        claims = await verify_tunnus_jwt(bearer_token, issuer=issuer, audience=audience, required_scope="")
+    except Exception as exc:
+        logger.warning("Tunnus JWT validation failed for write on tenant=%s: %s", tenant.id, exc)
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired Tunnus bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    raw_scope = claims.get("scope", "")
+    scopes = raw_scope.split() if isinstance(raw_scope, str) else list(raw_scope or [])
+    if WRITE_SCOPE in scopes:
+        return
+
+    groups = _extract_groups(claims)
+    parish = tenant_parish(tenant)
+    if not groups_allow_parish(groups, parish):
+        raise HTTPException(status_code=404, detail=f"Tenant '{tenant.id}' not found or disabled.")
+    wanted = write_group_for(parish)
+    if not any(g.strip().lstrip("/") == wanted for g in groups):
+        raise HTTPException(status_code=403, detail="Missing write permission for this tenant.")
+
+
 # --- Admin Authentication (Legacy Token + OIDC Public Client with Group Mapping) ---
 
 def get_admin_oidc_config() -> Dict[str, Any]:

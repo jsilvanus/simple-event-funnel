@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .linked_events import LinkedEventsClient, LinkedEventsError, raw_to_event_detail  # noqa: F401
+from .linked_events import LinkedEventsClient, LinkedEventsError, LinkedEventWrite, build_write_body, raw_to_event_detail
 from .katrina_client import KatrinaClient, redact_error, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
 from .maps import MapsNotSupported, MapUpstreamError  # noqa: F401  (re-exported for existing imports)
 from .models import EventDetail, RoomReservation, SlideSnippets, TenantConfig
@@ -381,6 +381,24 @@ class LinkedEventsAdapter(EventSourceAdapter):
             self._last_error = redact_error(exc)
             logger.error("Error fetching linked-events for tenant=%s: %s", self.tenant_id, type(exc).__name__)
             raise
+
+    def prepare_body(self, event: "LinkedEventWrite") -> Dict[str, Any]:
+        """Builds the Linked Events body for this tenant's publisher and data source."""
+        c = self._client
+        return build_write_body(
+            name=event.name,
+            start_time=event.start_time.isoformat(),
+            end_time=event.end_time.isoformat() if event.end_time else None,
+            publisher=c.publisher,
+            data_source=c.data_source,
+            location_id=event.location_id,
+            keyword_ids=event.keyword_ids or None,
+            description=event.description,
+            info_url=event.info_url,
+            base_url=self.base_url,
+            lang=self.language,
+            local_id=event.local_id,
+        )
 
     async def create_upstream_event(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return await self._client.create_event(body)
