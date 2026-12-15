@@ -67,7 +67,7 @@ class RoomReservation(BaseModel):
     is_primary: bool = False
 
 
-UPSTREAM_LABELS: Dict[str, str] = {"katrina": "Katrina", "kirkon-tapahtumat": "Kirkon tapahtumat"}
+UPSTREAM_LABELS: Dict[str, str] = {"katrina": "Katrina", "kirkon-tapahtumat": "Kirkon tapahtumat", "linked-events": "Linked Events"}
 
 
 class EventSource(BaseModel):
@@ -311,7 +311,7 @@ class SourceHealthStatus(BaseModel):
 class TenantConfig(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
     name: str
-    source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
+    source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
     maps: MapsConfig = Field(default_factory=MapsConfig)
     sources: List[SourceConfig] = Field(
@@ -341,7 +341,7 @@ class TenantConfig(BaseModel):
 class TenantPublicInfo(BaseModel):
     id: str
     name: str
-    source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
+    source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     is_default: bool
     auth_mode: Literal["none", "bearer", "tunnus"] = "none"
     mcp_enabled: bool = True
@@ -357,7 +357,7 @@ class MyTenantInfo(TenantPublicInfo):
 class TenantCreateRequest(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$", description="Unique tenant slug (lowercase alphanumeric, - or _)")
     name: str = Field(..., min_length=1, max_length=200)
-    source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
+    source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
     maps: Optional[MapsConfig] = Field(None, description="Per-tenant map settings; independent of source_type")
     sources: List[SourceConfig] = Field(default_factory=list, description="Event sources; when given, they replace the flat source fields")
@@ -381,7 +381,7 @@ class TenantCreateRequest(BaseModel):
 
 class TenantUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=200)
-    source_type: Optional[Literal["katrina", "kirkon-tapahtumat"]] = None
+    source_type: Optional[Literal["katrina", "kirkon-tapahtumat", "linked-events"]] = None
     source_config: Optional[Dict[str, Any]] = None
     maps: Optional[MapsConfig] = Field(None, description="Map settings; an empty bearer_token keeps the existing one")
     sources: Optional[List[SourceConfig]] = Field(None, description="Replaces the event sources when given; empty secrets keep the existing ones per source id")
@@ -406,7 +406,7 @@ class TenantUpdateRequest(BaseModel):
 class TenantAdminView(BaseModel):
     id: str
     name: str
-    source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
+    source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
     maps: MapsAdminView = Field(default_factory=MapsAdminView)
     sources: List[SourceAdminView] = Field(default_factory=list, description="Explicit sources (secrets masked); empty = legacy flat source")

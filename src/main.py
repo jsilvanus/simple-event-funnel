@@ -43,7 +43,8 @@ from .models import (
     SourceSummary,
 )
 from .katrina_client import mask_token, parse_katrina_base_url, redact_error
-from .adapters import EventSourceAdapter, HELSINKI_TZ, create_adapter
+from .adapters import EventSourceAdapter, HELSINKI_TZ, LinkedEventsAdapter, create_adapter
+from .linked_events import LinkedEventWrite, LinkedEventsError
 from .sources import (
     SOURCE_QUERY_PARAM,
     configured_sources,
@@ -63,7 +64,7 @@ from .sources import (
 from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
-from .auth import tenant_parish, verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
+from .auth import tenant_parish, verify_tenant_request_auth, verify_tenant_write_auth, authenticate_admin, get_admin_oidc_config
 from .root_page import render_root_page
 from .discovery import discovery_client
 from .mcp import (
@@ -100,6 +101,11 @@ def get_source_adapter(tenant: TenantConfig, source: SourceConfig) -> EventSourc
 def get_client_for(tenant: TenantConfig, source: Optional[SourceConfig] = None) -> EventSourceAdapter:
     """Adapter of `source`; default: the tenant's primary source (health, and main groups where no collection is named)."""
     return get_source_adapter(tenant, source or primary_source(tenant))
+
+
+def get_event_adapter(tenant: TenantConfig, source: Optional[SourceConfig] = None) -> EventSourceAdapter:
+    """Adapter of `source`, default the tenant's primary source (alias of get_client_for)."""
+    return get_client_for(tenant, source)
 
 
 def invalidate_tenant_cache(tenant_id: str) -> None:
@@ -438,6 +444,9 @@ def _sanitize_source_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(out.get("bearer_token"), str) and out["bearer_token"]:
         out["has_bearer_token"] = True
         out["bearer_token"] = mask_token(out["bearer_token"])
+    if isinstance(out.get("api_key"), str) and out["api_key"]:  # Linked Events write key
+        out["has_api_key"] = True
+        out["api_key"] = mask_token(out["api_key"])
     if isinstance(out.get("headers"), dict):
         sanitized_headers = dict(out["headers"])
         for hk, hv in list(sanitized_headers.items()):
@@ -482,7 +491,7 @@ def _normalize_source(src: SourceConfig) -> SourceConfig:
         "paaryhma": (src.paaryhma or "").strip() or None,
         "events_endpoint": src.events_endpoint.strip().lstrip("/"),
         "groups_endpoint": src.groups_endpoint.strip().lstrip("/"),
-        "source_config": {k: v for k, v in (src.source_config or {}).items() if k != "has_bearer_token"},
+        "source_config": {k: v for k, v in (src.source_config or {}).items() if k not in ("has_bearer_token", "has_api_key")},
     })
 
 
@@ -494,10 +503,11 @@ def _keep_source_secrets(src: SourceConfig, old: Optional[SourceConfig]) -> Sour
     tunnus = old.tunnus if (not src.tunnus or (old.tunnus and src.tunnus == mask_token(old.tunnus))) else src.tunnus
     cfg = dict(src.source_config or {})
     old_cfg = dict(old.source_config or {})
-    old_bearer = old_cfg.get("bearer_token")
-    bearer = cfg.get("bearer_token")
-    if isinstance(old_bearer, str) and old_bearer and (not bearer or bearer == mask_token(old_bearer)):
-        cfg["bearer_token"] = old_bearer
+    for secret_key in ("bearer_token", "api_key"):
+        old_secret = old_cfg.get(secret_key)
+        new_secret = cfg.get(secret_key)
+        if isinstance(old_secret, str) and old_secret and (not new_secret or new_secret == mask_token(old_secret)):
+            cfg[secret_key] = old_secret
     headers = cfg.get("headers")
     old_headers = old_cfg.get("headers")
     if isinstance(headers, dict) and isinstance(old_headers, dict):
@@ -976,6 +986,60 @@ async def fetch_map_views(tenant: TenantConfig, day: Optional[str] = None) -> Di
         raise _map_http_error(exc)
 
 
+async def resolve_write_tenant(
+    tenant_cfg: TenantConfig = Depends(resolve_tenant),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> TenantConfig:
+    """Resolves the tenant and enforces the Tunnus write permission for it."""
+    token = credentials.credentials if credentials else None
+    await verify_tenant_write_auth(tenant_cfg, token)
+    return tenant_cfg
+
+
+def _linked_events_adapter(tenant_cfg: TenantConfig) -> LinkedEventsAdapter:
+    # Writes go to the tenant's (first enabled) linked-events source, which need not be its primary one.
+    source = next((s for s in effective_sources(tenant_cfg) if s.type == "linked-events"), None)
+    if source is None or source.id == primary_source(tenant_cfg).id:
+        adapter = get_event_adapter(tenant_cfg)
+    else:
+        adapter = get_event_adapter(tenant_cfg, source)
+    if not isinstance(adapter, LinkedEventsAdapter):
+        raise HTTPException(status_code=400, detail=f"Tenant '{tenant_cfg.id}' is not a linked-events tenant.")
+    return adapter
+
+
+_EVENT_ID_PATTERN = r"^[A-Za-z0-9:_.-]{1,200}$"
+
+
+@app.post("/api/v1/linked-events/events", tags=["Linked Events"], status_code=201)
+async def create_linked_event(
+    body: LinkedEventWrite,
+    tenant_cfg: TenantConfig = Depends(resolve_write_tenant),
+):
+    """Creates an event on the tenant's Linked Events instance, under the tenant's publisher."""
+    adapter = _linked_events_adapter(tenant_cfg)
+    try:
+        created = await adapter.create_upstream_event(adapter.prepare_body(body))
+    except LinkedEventsError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"id": created.get("id")}
+
+
+@app.put("/api/v1/linked-events/events/{event_id}", tags=["Linked Events"])
+async def update_linked_event(
+    body: LinkedEventWrite,
+    event_id: str = Path(..., pattern=_EVENT_ID_PATTERN),
+    tenant_cfg: TenantConfig = Depends(resolve_write_tenant),
+):
+    """Replaces an event on the tenant's Linked Events instance. event_id is the upstream id."""
+    adapter = _linked_events_adapter(tenant_cfg)
+    try:
+        updated = await adapter.update_upstream_event(event_id, adapter.prepare_body(body))
+    except LinkedEventsError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {"id": updated.get("id", event_id)}
+
+
 @app.get("/api/v1/maps", tags=["Maps"])
 async def list_map_views(
     map_date: Optional[date] = Query(None, alias="date", description="Ask for event_count per view on this date (YYYY-MM-DD)"),
@@ -1296,9 +1360,11 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
     if payload.source_config is not None:
         merged_cfg = dict(payload.source_config)
         merged_cfg.pop("has_bearer_token", None)
+        merged_cfg.pop("has_api_key", None)
         existing_cfg = dict(existing.source_config or {})
-        if not merged_cfg.get("bearer_token") and existing_cfg.get("bearer_token"):
-            merged_cfg["bearer_token"] = existing_cfg["bearer_token"]
+        for secret_key in ("bearer_token", "api_key"):
+            if not merged_cfg.get(secret_key) and existing_cfg.get(secret_key):
+                merged_cfg[secret_key] = existing_cfg[secret_key]
         updates["source_config"] = merged_cfg
     if payload.sources is not None:
         updates["sources"] = _prepare_sources(payload.sources, configured_sources(existing))

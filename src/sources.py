@@ -26,10 +26,11 @@ SOURCE_QUERY_PARAM = "source"
 SOURCE_TYPE_META = {
     "katrina": {"label": "Katrina", "typical_days": None},
     "kirkon-tapahtumat": {"label": "Kirkon tapahtumat", "typical_days": 7},
+    "linked-events": {"label": "Linked Events", "typical_days": None},
 }
 
 # Id given to the legacy source synthesized from the flat TenantConfig fields.
-LEGACY_SOURCE_IDS = {"katrina": "katrina", "kirkon-tapahtumat": "kt"}
+LEGACY_SOURCE_IDS = {"katrina": "katrina", "kirkon-tapahtumat": "kt", "linked-events": "le"}
 
 
 def legacy_source(tenant: TenantConfig) -> SourceConfig:

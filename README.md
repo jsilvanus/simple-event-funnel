@@ -36,6 +36,8 @@ Palvelu tarjoaa:
 | `GET` | `/api/v1/maps` | Vuokralaisen karttanäkymät (vain Kirkon tapahtumat -lähde, `sieve-map`) |
 | `GET` | `/api/v1/maps/{slug}/{date}/{zoom}.svg` | Karttanäkymä SVG:nä päivän tapahtumilla (Canva-yhteensopiva) |
 | `GET` | `/api/v1/canva/table/maps` | Canva DataTable karttanäkymistä ja SVG-osoitteista |
+| `POST` | `/api/v1/linked-events/events?tenant=<id>` | Luo tapahtuma tenantin Linked Events -instanssiin (vaatii Tunnus-kirjoitusoikeuden: `events:write` tai `parish/<seurakunta>/sieve-write`) |
+| `PUT` | `/api/v1/linked-events/events/{id}?tenant=<id>` | Päivittää tapahtuman Linked Events -instanssissa (sama kirjoitusoikeus) |
 | `GET` | `/.well-known/tunnus-discovery`| Tunnus Service Discovery -rekisteröintimanifesti |
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja Katrina-yhteyden terveystarkistus |
 

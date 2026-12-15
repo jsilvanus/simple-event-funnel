@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from .linked_events import LinkedEventsClient, LinkedEventsError, LinkedEventWrite, build_write_body, raw_to_event_detail
 from .katrina_client import KatrinaClient, redact_error, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
 from .maps import MapsNotSupported, MapUpstreamError  # noqa: F401  (re-exported for existing imports)
 from .models import EventDetail, RoomReservation, SlideSnippets, TenantConfig
@@ -341,9 +342,117 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
         ]
 
 
+class LinkedEventsAdapter(EventSourceAdapter):
+    """
+    Adapter for any Linked Events instance (Helsinki's linkedevents API or a fork such as
+    Tavastia Events). Each tenant brings its own base URL and source_config:
+      publisher       (required) organisation id on that instance; reads are filtered to it
+      api_key         (optional) write key, sent in api_key_header
+      api_key_header  (optional, default "apikey")
+      data_source     (optional, default "sieve") used for created events
+      language        (optional, default "fi")
+    Reads are used for display. Writes go through create_upstream_event / update_upstream_event.
+    """
+
+    source_type = "linked-events"
+
+    def __init__(self, tenant: TenantConfig):
+        self.tenant_id = tenant.id
+        self.tenant_name = tenant.name
+        self.base_url = tenant.base_url.strip().rstrip("/")
+        self.source_config: Dict[str, Any] = dict(tenant.source_config or {})
+        self.language = str(self.source_config.get("language") or "fi")
+        self._last_successful_sync: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+        self._is_online = False
+        self._client = self._build_client()
+
+    def _build_client(self) -> LinkedEventsClient:
+        return LinkedEventsClient(
+            base_url=self.base_url,
+            publisher=str(self.source_config.get("publisher") or ""),
+            api_key=str(self.source_config.get("api_key") or ""),
+            data_source=str(self.source_config.get("data_source") or "sieve"),
+            language=self.language,
+            api_key_header=str(self.source_config.get("api_key_header") or "apikey"),
+        )
+
+    def matches_tenant(self, tenant: TenantConfig) -> bool:
+        return (
+            tenant.source_type == "linked-events"
+            and self.base_url == tenant.base_url.strip().rstrip("/")
+            and self.tenant_name == tenant.name
+            and self.source_config == dict(tenant.source_config or {})
+        )
+
+    async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
+        today = datetime.now(HELSINKI_TZ).date().isoformat()
+        try:
+            raw_items = await self._client.list_events(start=today)
+            normalized: List[EventDetail] = []
+            for raw in raw_items:
+                try:
+                    normalized.append(raw_to_event_detail(raw, self.language))
+                except Exception as exc:
+                    logger.warning("Skipping malformed linked-events item (tenant=%s): %s", self.tenant_id, type(exc).__name__)
+            normalized.sort(key=lambda x: x.start_time)
+            self._is_online = True
+            self._last_successful_sync = datetime.now()
+            self._last_error = None
+            return normalized, raw_items
+        except Exception as exc:
+            self._is_online = False
+            self._last_error = redact_error(exc)
+            logger.error("Error fetching linked-events for tenant=%s: %s", self.tenant_id, type(exc).__name__)
+            raise
+
+    def prepare_body(self, event: "LinkedEventWrite") -> Dict[str, Any]:
+        """Builds the Linked Events body for this tenant's publisher and data source."""
+        c = self._client
+        return build_write_body(
+            name=event.name,
+            start_time=event.start_time.isoformat(),
+            end_time=event.end_time.isoformat() if event.end_time else None,
+            publisher=c.publisher,
+            data_source=c.data_source,
+            location_id=event.location_id,
+            keyword_ids=event.keyword_ids or None,
+            description=event.description,
+            info_url=event.info_url,
+            base_url=self.base_url,
+            lang=self.language,
+            local_id=event.local_id,
+        )
+
+    async def create_upstream_event(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._client.create_event(body)
+
+    async def update_upstream_event(self, event_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._client.update_event(event_id, body)
+
+    async def fetch_main_groups(self) -> List[Dict[str, str]]:
+        return []
+
+    async def test_connection(self) -> Dict[str, Any]:
+        try:
+            items = await self._client.list_events()
+            return {"ok": True, "source_type": self.source_type, "count": len(items)}
+        except Exception as exc:
+            return {"ok": False, "source_type": self.source_type, "error": redact_error(exc)}
+
+    def get_health(self) -> Dict[str, Any]:
+        return {
+            "source_type": self.source_type,
+            "online": self._is_online,
+            "last_successful_sync": self._last_successful_sync.isoformat() if self._last_successful_sync else None,
+            "last_error": self._last_error,
+        }
+
+
 ADAPTER_REGISTRY = {
     "katrina": KatrinaAdapter,
     "kirkon-tapahtumat": KirkonTapahtumatAdapter,
+    "linked-events": LinkedEventsAdapter,
 }
 
 
