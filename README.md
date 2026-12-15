@@ -47,6 +47,14 @@ Palvelu tarjoaa:
 
 ---
 
+**Tapahtumakokoelmat (lähteet):** Seurakunta (vuokralainen) voi saada tapahtumia useasta lähteestä: Katrinasta ja/tai Kirkon tapahtumista. Jokainen lähde on oma kokoelmansa. Kokoelmia ei yhdistetä, ja tapahtumien tunnukset ovat lähteen omia tunnuksia.
+- Lähteet asetetaan vuokralaisen kenttään `sources` (`id`, `type`, `enabled`, lähdekohtaiset tunnukset ja valinnainen `horizon_days`). Ilman listaa vanhat yksittäiset kentät muodostavat yhden lähteen (id `katrina` tai `kt`), ja vanhat vuokralaiset toimivat ennallaan.
+- `source`-parametri valitsee kokoelman (`?source=kt`, `?source=katrina`) tapahtumapäätepisteissä (`/api/v1/events`, `/api/v1/events/{id}`, `/api/v1/categories`, `/api/v1/venues`, Canva-taulukot, `/api/v1/sync`, `/api/v1/sync/status`) ja MCP-työkaluissa. Ilman parametria käytetään oletuskokoelmaa, eli vuokralaisen ensimmäistä käytössä olevaa lähdettä. Tuntematon tai pois käytöstä oleva lähde antaa 404.
+- `GET /api/v1/sources?tenant=<id>` listaa kokoelmat: tyypin, nimen, oletusmerkinnän, `live`-tilan (käytössä, konfiguroitu eikä viimeisin synkronointi epäonnistunut), tyypillisen ennakointiajan (`horizon.typical_days`, Kirkon tapahtumat 7 päivää, Katrina `null` = vaihtelee) sekä välimuistin tapahtumamäärän ja ajanjakson.
+- Katrina ilman web-moduulia (paikkamerkki) ei ole live.
+- `POST /api/v1/sync` synkronoi jokaisen kokoelman erikseen. Yhden lähteen virhe ei estä muita, ja vastauksen `sources`-listassa on kunkin oma tulos.
+- Admin-UI:n "Event sources" -osiossa lähteitä lisätään ja poistetaan. Salaisuudet näytetään maskattuina, ja tyhjä salaisuuskenttä päivityksessä säilyttää saman id:n tallennetun arvon.
+
 ## 🛠️ Paikallinen kehitys ja testaus
 
 ### Vaatimukset:

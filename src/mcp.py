@@ -4,7 +4,7 @@ import hmac
 import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
 from fastapi import HTTPException
@@ -20,7 +20,8 @@ from .auth import (
 )
 from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .database import db_manager
-from .models import TenantConfig
+from .models import SourceConfig, TenantConfig
+from .sources import default_source, find_event, legacy_source, resolve_source, storage_key
 
 logger = logging.getLogger("simple-event-funnel.mcp")
 
@@ -114,6 +115,15 @@ async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
 MAP_TOOL_NAMES = ("list_map_views", "get_map_svg")
 
 
+# Collection selector shared by the event tools (same name as the ?source= query parameter).
+SOURCE_PROP = {
+    "source": {
+        "type": "string",
+        "description": "Event collection (source id from the tenant's sources, e.g. 'kt' or 'katrina'). Omitted = default collection.",
+    },
+}
+
+
 def _public_tenant_tools(include_maps: bool = True) -> List[Dict[str, Any]]:
     tools = _all_public_tenant_tools()
     return tools if include_maps else [t for t in tools if t["name"] not in MAP_TOOL_NAMES]
@@ -134,6 +144,7 @@ def _all_public_tenant_tools() -> List[Dict[str, Any]]:
                     "q": {"type": "string", "description": "Keyword search"},
                     "page": {"type": "integer", "minimum": 1, "default": 1},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                    **SOURCE_PROP,
                 },
                 "additionalProperties": False,
             },
@@ -146,6 +157,7 @@ def _all_public_tenant_tools() -> List[Dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Event ID"},
+                    **SOURCE_PROP,
                 },
                 "required": ["id"],
                 "additionalProperties": False,
@@ -155,13 +167,13 @@ def _all_public_tenant_tools() -> List[Dict[str, Any]]:
         {
             "name": "list_categories",
             "description": "List event categories and Katrina main groups (paaryhmat).",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "inputSchema": {"type": "object", "properties": dict(SOURCE_PROP), "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
         {
             "name": "list_venues",
             "description": "List church venues and addresses.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "inputSchema": {"type": "object", "properties": dict(SOURCE_PROP), "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
         {
@@ -211,14 +223,14 @@ def _platform_superuser_tools() -> List[Dict[str, Any]]:
         *tenant_tools,
         {
             "name": "sync_tenant",
-            "description": "[Superuser] Trigger an immediate upstream sync from Katrina ERP to PostgreSQL for a tenant.",
-            "inputSchema": {"type": "object", "properties": dict(tenant_prop), "additionalProperties": False},
+            "description": "[Superuser] Trigger an immediate upstream sync to PostgreSQL for a tenant: every enabled collection, or one with 'source'.",
+            "inputSchema": {"type": "object", "properties": {**tenant_prop, **SOURCE_PROP}, "additionalProperties": False},
             "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": True},
         },
         {
             "name": "get_sync_status",
-            "description": "[Superuser] Inspect database cache and last sync status for a tenant.",
-            "inputSchema": {"type": "object", "properties": dict(tenant_prop), "additionalProperties": False},
+            "description": "[Superuser] Inspect database cache and last sync status for a tenant collection.",
+            "inputSchema": {"type": "object", "properties": {**tenant_prop, **SOURCE_PROP}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
         {
@@ -336,6 +348,18 @@ async def handle_mcp_request(
     }
 
 
+def _source_arg(tenant_cfg: TenantConfig, args: Dict[str, Any]) -> Tuple[Optional[SourceConfig], Optional[Dict[str, Any]]]:
+    """The collection named by the 'source' argument (default collection when omitted), or an error result."""
+    try:
+        return resolve_source(tenant_cfg, args.get("source")), None
+    except HTTPException as exc:
+        return None, _err_result(str(exc.detail))
+
+
+def _storage_key_for(tenant_cfg: TenantConfig, source_cfg: Optional[SourceConfig]) -> str:
+    return storage_key(tenant_cfg, source_cfg or default_source(tenant_cfg) or legacy_source(tenant_cfg))
+
+
 async def _execute_tool(
     name: str,
     args: Dict[str, Any],
@@ -388,8 +412,19 @@ async def _execute_tool(
             except HTTPException as exc:
                 return _oauth_challenge_result(public_url, str(exc.detail))
 
+    if name in ("list_events", "get_event", "list_categories", "list_venues", "get_sync_status"):
+        source_cfg, err = _source_arg(tenant_cfg, args)
+        if err is not None:
+            return err
+    if name == "sync_tenant" and str(args.get("source") or "").strip():
+        source_cfg, err = _source_arg(tenant_cfg, args)
+        if err is not None:
+            return err
+    elif name == "sync_tenant":
+        source_cfg = None
+
     if name == "list_events":
-        events = await get_events_fn(tenant_cfg)
+        events = await get_events_fn(tenant_cfg, source_cfg)
         start_date = args.get("start_date")
         end_date = args.get("end_date")
         category = args.get("category")
@@ -431,32 +466,39 @@ async def _execute_tool(
             }
             for e in events[offset : offset + limit]
         ]
-        return _ok_result({"tenant": tenant_cfg.id, "total": total, "page": page, "limit": limit, "items": page_items})
+        return _ok_result({
+            "tenant": tenant_cfg.id,
+            "source": source_cfg.id,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "items": page_items,
+        })
 
     if name == "get_event":
         ev_id = str(args.get("id", "")).strip()
         if not ev_id:
             return _err_result("Parameter 'id' is required.")
-        events = await get_events_fn(tenant_cfg)
-        for ev in events:
-            if ev.id == ev_id:
-                return _ok_result(ev.model_dump())
-        return _err_result(f"Event '{ev_id}' not found for tenant '{tenant_cfg.id}'.")
+        events = await get_events_fn(tenant_cfg, source_cfg)
+        ev = find_event(events, ev_id)
+        if ev is not None:
+            return _ok_result(ev.model_dump())
+        return _err_result(f"Event '{ev_id}' not found in source '{source_cfg.id}' of tenant '{tenant_cfg.id}'.")
 
     if name == "list_categories":
-        events = await get_events_fn(tenant_cfg)
+        events = await get_events_fn(tenant_cfg, source_cfg)
         cats = sorted({c for e in events for c in ([e.category] + list(e.categories)) if c})
-        client = get_client_fn(tenant_cfg)
+        client = get_client_fn(tenant_cfg, source_cfg)
         main_groups = await client.fetch_main_groups()
-        return _ok_result({"tenant": tenant_cfg.id, "categories": cats, "main_groups": main_groups})
+        return _ok_result({"tenant": tenant_cfg.id, "source": source_cfg.id, "categories": cats, "main_groups": main_groups})
 
     if name == "list_venues":
-        events = await get_events_fn(tenant_cfg)
+        events = await get_events_fn(tenant_cfg, source_cfg)
         venues = {}
         for e in events:
             if e.venue and e.venue not in venues:
                 venues[e.venue] = {"name": e.venue, "address": e.venue_address}
-        return _ok_result({"tenant": tenant_cfg.id, "venues": list(venues.values())})
+        return _ok_result({"tenant": tenant_cfg.id, "source": source_cfg.id, "venues": list(venues.values())})
 
     if name in ("list_map_views", "get_map_svg"):
         maps = MapsClient(tenant_cfg)
@@ -486,18 +528,22 @@ async def _execute_tool(
             return _err_result(f"Map upstream error ({exc.status}): {exc.detail}")
 
     if name == "sync_tenant":
-        events = await sync_fn(tenant_cfg)
-        status_info = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
+        try:
+            result = await sync_fn(tenant_cfg, source_cfg)
+        except Exception as exc:
+            if source_cfg is None:
+                raise
+            return _err_result(f"Sync of source '{source_cfg.id}' failed: {exc}")
+        status_info = await db_manager.get_sync_status(tenant_id=_storage_key_for(tenant_cfg, source_cfg))
         return _ok_result({
-            "status": "ok",
             "tenant_id": tenant_cfg.id,
-            "events_count": len(events),
+            **result,
             "backend": status_info.get("backend", "in-memory"),
             "synced_at": datetime.now().isoformat(),
         })
 
     if name == "get_sync_status":
-        status_info = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
+        status_info = await db_manager.get_sync_status(tenant_id=_storage_key_for(tenant_cfg, source_cfg))
         return _ok_result(status_info)
 
     if name == "get_tenant_health":

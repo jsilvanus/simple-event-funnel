@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .models import (
     MapsConfig,
+    SourceConfig,
     EventDetail,
     KatrinaRawEvent,
     SlideSnippets,
@@ -32,6 +33,11 @@ except ImportError:
     logger.warning("asyncpg is not installed. Database caching will operate in memory-only mode.")
 
 
+def _collection_of(storage_key: str, tenant_id: str) -> bool:
+    """True for the tenant's own key ('<tenant>') and its per-source keys ('<tenant>/<source>')."""
+    return storage_key == tenant_id or storage_key.startswith(tenant_id + "/")
+
+
 class DatabaseManager:
     def __init__(self):
         self.pool: Optional[Any] = None
@@ -40,6 +46,8 @@ class DatabaseManager:
         self._memory_fallback: Dict[str, Dict[str, EventDetail]] = {}
         self._memory_sync_times: Dict[str, datetime] = {}
         self._memory_tenants: Dict[str, TenantConfig] = {}
+        # tenant_id -> (status, error) of the last save, for the in-memory backend
+        self._memory_sync_state: Dict[str, Tuple[str, Optional[str]]] = {}
 
     def _resolve_dsn(self) -> Optional[str]:
         database_url = os.getenv("DATABASE_URL", "").strip()
@@ -111,6 +119,7 @@ class DatabaseManager:
             source_type VARCHAR(64) NOT NULL DEFAULT 'katrina',
             source_config JSONB NOT NULL DEFAULT '{}',
             maps_config JSONB NOT NULL DEFAULT '{}',
+            sources JSONB NOT NULL DEFAULT '[]',
             base_url TEXT NOT NULL,
             srktunnus VARCHAR(64),
             srknimi VARCHAR(64),
@@ -175,6 +184,8 @@ class DatabaseManager:
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS maps_config JSONB NOT NULL DEFAULT '{}';
         ALTER TABLE katrina_tenants
+            ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]';
+        ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS auth_mode VARCHAR(16) NOT NULL DEFAULT 'none';
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS api_bearer_key TEXT NOT NULL DEFAULT '';
@@ -204,6 +215,18 @@ class DatabaseManager:
             END IF;
         END $$;
         CREATE INDEX IF NOT EXISTS idx_katrina_events_tenant_start ON katrina_events_cache (tenant_id, start_time);
+        -- Per-collection keys are '<tenant>/<source>' (tenant slug <= 63, source slug <= 31 chars): widen both key columns.
+        DO $$
+        BEGIN
+            IF (SELECT character_maximum_length FROM information_schema.columns
+                WHERE table_name = 'katrina_events_cache' AND column_name = 'tenant_id') < 160 THEN
+                ALTER TABLE katrina_events_cache ALTER COLUMN tenant_id TYPE VARCHAR(160);
+            END IF;
+            IF (SELECT character_maximum_length FROM information_schema.columns
+                WHERE table_name = 'katrina_sync_state' AND column_name = 'key') < 160 THEN
+                ALTER TABLE katrina_sync_state ALTER COLUMN key TYPE VARCHAR(160);
+            END IF;
+        END $$;
         """
         async with self.pool.acquire() as conn:
             await conn.execute(query)
@@ -219,12 +242,16 @@ class DatabaseManager:
         raw_maps = row["maps_config"]
         if isinstance(raw_maps, str):
             raw_maps = json.loads(raw_maps)
+        raw_sources = row.get("sources")  # asyncpg.Record and dict both support get()
+        if isinstance(raw_sources, str):
+            raw_sources = json.loads(raw_sources)
         return TenantConfig(
             id=row["id"],
             name=row["name"],
             source_type=row["source_type"] or "katrina",
             source_config=raw_cfg if isinstance(raw_cfg, dict) else {},
             maps=MapsConfig(**raw_maps) if isinstance(raw_maps, dict) else MapsConfig(),
+            sources=[SourceConfig.model_validate(s) for s in raw_sources] if isinstance(raw_sources, list) else [],
             base_url=row["base_url"],
             srktunnus=row["srktunnus"],
             srknimi=row["srknimi"],
@@ -286,7 +313,7 @@ class DatabaseManager:
                         SELECT id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                events_endpoint, groups_endpoint, mock_mode,
                                auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                               mcp_enabled, enabled, is_default, public_url, created_at, updated_at
+                               mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
                         FROM katrina_tenants
                         ORDER BY is_default DESC, name ASC;
                         """
@@ -309,7 +336,7 @@ class DatabaseManager:
                         SELECT id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                events_endpoint, groups_endpoint, mock_mode,
                                auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                               mcp_enabled, enabled, is_default, public_url, created_at, updated_at
+                               mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
                         FROM katrina_tenants
                         WHERE id = $1;
                         """,
@@ -376,12 +403,12 @@ class DatabaseManager:
                                 id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                 events_endpoint, groups_endpoint, mock_mode,
                                 auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                                mcp_enabled, enabled, is_default, public_url, created_at, updated_at
+                                mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
                             ) VALUES (
                                 $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10,
                                 $11, $12, $13,
                                 $14, $15, $16, $17,
-                                $18, $19, $20, $21, $22, $23
+                                $18, $19, $20, $21, $22, $23, $24::jsonb
                             )
                             ON CONFLICT (id) DO UPDATE SET
                                 name = EXCLUDED.name,
@@ -404,11 +431,12 @@ class DatabaseManager:
                                 enabled = EXCLUDED.enabled,
                                 is_default = EXCLUDED.is_default,
                                 public_url = EXCLUDED.public_url,
-                                updated_at = EXCLUDED.updated_at
+                                updated_at = EXCLUDED.updated_at,
+                                sources = EXCLUDED.sources
                             RETURNING id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                       events_endpoint, groups_endpoint, mock_mode,
                                       auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                                      mcp_enabled, enabled, is_default, public_url, created_at, updated_at;
+                                      mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources;
                             """,
                             normalized_tenant.id,
                             normalized_tenant.name,
@@ -433,6 +461,7 @@ class DatabaseManager:
                             normalized_tenant.public_url,
                             now,
                             now,
+                            json.dumps([src.model_dump() for src in normalized_tenant.sources]),
                         )
                         if row:
                             saved = self._row_to_tenant(row)
@@ -447,16 +476,24 @@ class DatabaseManager:
     async def delete_tenant(self, tenant_id: str) -> bool:
         existed = tenant_id in self._memory_tenants
         self._memory_tenants.pop(tenant_id, None)
-        self._memory_fallback.pop(tenant_id, None)
-        self._memory_sync_times.pop(tenant_id, None)
+        for store in (self._memory_fallback, self._memory_sync_times, self._memory_sync_state):
+            for key in [k for k in store if _collection_of(k, tenant_id)]:
+                del store[key]
 
         if self.is_connected and self.pool:
             try:
                 async with self.pool.acquire() as conn:
                     async with conn.transaction():
                         res = await conn.execute("DELETE FROM katrina_tenants WHERE id = $1;", tenant_id)
-                        await conn.execute("DELETE FROM katrina_events_cache WHERE tenant_id = $1;", tenant_id)
-                        await conn.execute("DELETE FROM katrina_sync_state WHERE key = $1;", f"events:{tenant_id}")
+                        # Collections are keyed '<tenant>' or '<tenant>/<source>'.
+                        await conn.execute(
+                            "DELETE FROM katrina_events_cache WHERE tenant_id = $1 OR starts_with(tenant_id, $2);",
+                            tenant_id, f"{tenant_id}/",
+                        )
+                        await conn.execute(
+                            "DELETE FROM katrina_sync_state WHERE key = $1 OR starts_with(key, $2);",
+                            f"events:{tenant_id}", f"events:{tenant_id}/",
+                        )
                         existed = res.endswith("1") or existed
             except Exception as exc:
                 self.last_error = str(exc)
@@ -476,9 +513,13 @@ class DatabaseManager:
         raw_events: Optional[List[KatrinaRawEvent]] = None,
         tenant_id: str = "riihimaki",
     ):
-        """Saves or updates normalized events for a specific tenant into PostgreSQL or memory."""
+        """Saves or updates the events of one collection (storage key '<tenant>' or '<tenant>/<source>').
+
+        Events are upserted; rows that disappeared upstream stay cached, as before.
+        """
         now = datetime.now(timezone.utc)
         self._memory_sync_times[tenant_id] = now
+        self._memory_sync_state[tenant_id] = ("success", None)
         tenant_mem = self._memory_fallback.setdefault(tenant_id, {})
         for ev in events:
             tenant_mem[ev.id] = ev
@@ -576,6 +617,30 @@ class DatabaseManager:
         except Exception as exc:
             self.last_error = str(exc)
             logger.error("Failed to save events for tenant=%s to PostgreSQL: %s", tenant_id, exc)
+
+    async def save_sync_error(self, tenant_id: str, error_message: str) -> None:
+        """Records a failed sync for one collection. Cached events are kept."""
+        now = datetime.now(timezone.utc)
+        self._memory_sync_times[tenant_id] = now
+        self._memory_sync_state[tenant_id] = ("error", error_message)
+        if not self.is_connected or not self.pool:
+            return
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO katrina_sync_state (key, last_sync, status, item_count, error_message)
+                    VALUES ($1, $2, 'error', 0, $3)
+                    ON CONFLICT (key) DO UPDATE SET
+                        last_sync = EXCLUDED.last_sync,
+                        status = 'error',
+                        error_message = EXCLUDED.error_message;
+                    """,
+                    f"events:{tenant_id}", now, error_message,
+                )
+        except Exception as exc:
+            self.last_error = str(exc)
+            logger.error("Failed to record sync error for tenant=%s in PostgreSQL: %s", tenant_id, exc)
 
     async def get_all_events(self, tenant_id: str = "riihimaki") -> List[EventDetail]:
         """Returns all events for a tenant sorted by start_time."""
@@ -677,14 +742,15 @@ class DatabaseManager:
                     "error": str(exc),
                 }
 
+        mem_status, mem_error = self._memory_sync_state.get(tenant_id, ("success", None))
         return {
             "tenant_id": tenant_id,
             "backend": "in-memory",
             "connected": False,
             "last_sync": mem_sync.isoformat() if mem_sync else None,
-            "status": "healthy",
+            "status": "error" if mem_status == "error" else "healthy",
             "item_count": mem_count,
-            "error": self.last_error,
+            "error": mem_error or self.last_error,
         }
 
 

@@ -502,7 +502,11 @@
       overflow-x: auto;
       font-size: 0.85rem;
     }
-  </style>
+      .source-row { border: 1px solid #bbb; border-radius: 6px; padding: 0.75rem; margin: 0.5rem 0; display: grid; gap: 0.5rem; }
+    .source-head, .source-katrina, .source-kt, .source-common { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: flex-end; }
+    .source-field { display: flex; flex-direction: column; gap: 0.2rem; flex: 1 1 10rem; min-width: 8rem; }
+    .source-row [hidden] { display: none !important; }
+</style>
 </head>
 <body>
   <div class="container">
@@ -812,6 +816,13 @@
           </div>
         </div>
 
+        <fieldset id="sources-fieldset">
+          <legend>Event sources (optional)</legend>
+          <p class="hint">A parish can take events from several sources at once, each with its own credentials. When sources are listed here they replace the primary source above. Blank secrets keep the saved secret of the source with the same id.</p>
+          <div id="sources-list"></div>
+          <button type="button" class="btn-sm" id="add-source-btn">+ Add source</button>
+        </fieldset>
+
         <fieldset>
           <legend>API Consumer Authentication (Optional)</legend>
           <div class="checkbox-row">
@@ -1072,6 +1083,10 @@
       const fEnabled = document.getElementById("f-enabled");
       const fIsDefault = document.getElementById("f-is-default");
       const toggleFTunnusBtn = document.getElementById("toggle-f-tunnus");
+      const sourcesList = document.getElementById("sources-list");
+      const addSourceBtn = document.getElementById("add-source-btn");
+      let sourcesTouched = false;
+      let editingHasExplicitSources = false;
 
       const deleteDialog = document.getElementById("delete-dialog");
       const deleteDialogDesc = document.getElementById("delete-dialog-desc");
@@ -1264,6 +1279,12 @@
             tdIds.appendChild(createEl("span", { className: "mono" }, `${srcLabel}${orgPart}`));
             tdIds.appendChild(createEl("span", { className: "subtext mono" }, tokPart));
           }
+          // Explicit collections with their live state (live = enabled, configured and the latest sync did not fail).
+          for (const src of t.sources || []) {
+            const state = src.enabled === false ? "disabled" : (src.live ? "live" : "not live");
+            const errPart = src.last_error ? ` | error: ${src.last_error}` : "";
+            tdIds.appendChild(createEl("span", { className: "subtext mono" }, `collection ${src.id} (${src.type}): ${state}${errPart}`));
+          }
           tr.appendChild(tdIds);
 
           // 4. Status
@@ -1382,6 +1403,202 @@
         validateField(fBaseUrl);
       });
 
+      function sourceField(labelText, input) {
+        const label = createEl("label", { className: "source-field" }, labelText);
+        label.appendChild(input);
+        return label;
+      }
+
+      function selectOf(options, value) {
+        const sel = createEl("select", {});
+        for (const [v, label] of options) sel.appendChild(createEl("option", { value: v }, label));
+        sel.value = value;
+        return sel;
+      }
+
+      function textOf(value, attrs = {}) {
+        const input = createEl("input", { type: "text", autocomplete: "off", spellcheck: "false", ...attrs });
+        input.value = value || "";
+        return input;
+      }
+
+      function secretOf(savedLabel) {
+        const input = createEl("input", { type: "password", autocomplete: "new-password", spellcheck: "false" });
+        input.placeholder = savedLabel || "";
+        return input;
+      }
+
+      // One editable event source. `src` has the admin-view shape (secrets masked, has_* flags).
+      function buildSourceRow(src = {}) {
+        const cfg = src.source_config || {};
+        const row = createEl("div", { className: "source-row" });
+
+        const typeSel = selectOf([["katrina", "katrina"], ["kirkon-tapahtumat", "kirkon-tapahtumat"]], src.type || "katrina");
+        const idIn = textOf(src.id || "", { pattern: "^[a-z0-9][a-z0-9_-]{0,30}$", maxlength: "31", placeholder: "katrina or kt", "aria-label": "Source id" });
+        const enabledBox = createEl("input", { type: "checkbox" });
+        enabledBox.checked = src.enabled !== false;
+        const removeBtn = createEl("button", { type: "button", className: "btn-sm" }, "Remove");
+        removeBtn.addEventListener("click", () => { sourcesTouched = true; row.remove(); });
+        const head = createEl("div", { className: "source-head" });
+        head.append(
+          sourceField("Type", typeSel),
+          sourceField("Id (slug)", idIn),
+          createEl("label", { className: "source-field" }),
+          removeBtn,
+        );
+        head.children[2].append(enabledBox, document.createTextNode(" enabled"));
+
+        const katrina = createEl("div", { className: "source-katrina" });
+        const srktunnusIn = textOf(src.srktunnus);
+        const srknimiIn = textOf(src.srknimi);
+        const tunnusIn = secretOf(src.has_tunnus ? `${src.tunnus_masked || "••••"} (saved)` : "");
+        const paaryhmaIn = textOf(src.paaryhma);
+        const groupsIn = textOf(src.groups_endpoint || "paaryhmat.php");
+        katrina.append(
+          sourceField("srktunnus", srktunnusIn),
+          sourceField("srknimi", srknimiIn),
+          sourceField("Katrina token (blank = keep)", tunnusIn),
+          sourceField("paaryhma", paaryhmaIn),
+          sourceField("groups_endpoint", groupsIn),
+        );
+
+        const kt = createEl("div", { className: "source-kt" });
+        const orgIn = textOf(cfg.org_id);
+        const bearerIn = secretOf(cfg.has_bearer_token ? `${cfg.bearer_token || "••••"} (saved)` : "");
+        const paramsIn = textOf(cfg.params && Object.keys(cfg.params).length ? JSON.stringify(cfg.params) : "", { placeholder: '{"key": "value"}' });
+        kt.append(
+          sourceField("org_id", orgIn),
+          sourceField("Bearer token (blank = keep)", bearerIn),
+          sourceField("params (JSON object)", paramsIn),
+        );
+
+        const common = createEl("div", { className: "source-common" });
+        const baseIn = textOf(src.base_url, { placeholder: "https://…" });
+        const eventsIn = textOf(src.events_endpoint || "lehteen.php");
+        const mockSel = selectOf([["auto", "auto"], ["always", "always"], ["never", "never"]], src.mock_mode || "auto");
+        const horizonIn = textOf(src.horizon_days != null ? String(src.horizon_days) : "", { placeholder: "type default", inputmode: "numeric", "aria-label": "Horizon days" });
+        common.append(
+          sourceField("Base URL", baseIn),
+          sourceField("events_endpoint", eventsIn),
+          sourceField("Mock mode", mockSel),
+          sourceField("Horizon days (optional)", horizonIn),
+        );
+
+        // Settings the form does not edit (e.g. headers, masked on read and restored by the server) pass through.
+        const extra = { ...cfg };
+        for (const k of ["bearer_token", "has_bearer_token", "org_id", "params"]) delete extra[k];
+
+        const applyType = () => {
+          katrina.hidden = typeSel.value !== "katrina";
+          kt.hidden = typeSel.value === "katrina";
+        };
+        typeSel.addEventListener("change", applyType);
+        applyType();
+
+        row.readSource = () => {
+          const out = {
+            id: idIn.value.trim(),
+            type: typeSel.value,
+            enabled: enabledBox.checked,
+            base_url: baseIn.value.trim(),
+            events_endpoint: eventsIn.value.trim() || "lehteen.php",
+            mock_mode: mockSel.value,
+            horizon_days: horizonIn.value.trim() ? Number(horizonIn.value.trim()) : null,
+          };
+          if (!Number.isInteger(out.horizon_days ?? 1) || (out.horizon_days !== null && out.horizon_days < 1)) {
+            throw new Error(`Source '${out.id}': horizon days must be a whole number of at least 1.`);
+          }
+          if (typeSel.value === "katrina") {
+            out.srktunnus = srktunnusIn.value.trim() || null;
+            out.srknimi = srknimiIn.value.trim() || null;
+            out.paaryhma = paaryhmaIn.value.trim() || null;
+            out.groups_endpoint = groupsIn.value.trim() || "paaryhmat.php";
+            out.tunnus = tunnusIn.value;
+            out.source_config = { ...extra };
+          } else {
+            let params = {};
+            const rawParams = paramsIn.value.trim();
+            if (rawParams) {
+              try {
+                params = JSON.parse(rawParams);
+              } catch {
+                throw new Error(`Source '${out.id}': params must be valid JSON.`);
+              }
+              if (typeof params !== "object" || Array.isArray(params) || params === null) {
+                throw new Error(`Source '${out.id}': params must be a JSON object.`);
+              }
+            }
+            const cfgOut = { ...extra };
+            if (Object.keys(params).length) cfgOut.params = params;
+            if (orgIn.value.trim()) cfgOut.org_id = orgIn.value.trim();
+            if (bearerIn.value.trim()) cfgOut.bearer_token = bearerIn.value.trim();
+            out.tunnus = "";
+            out.source_config = cfgOut;
+          }
+          return out;
+        };
+
+        row.append(head, katrina, kt, common);
+        return row;
+      }
+
+      function renderSourceRows(sources) {
+        sourcesList.textContent = "";
+        for (const src of sources) sourcesList.appendChild(buildSourceRow(src));
+      }
+
+      // Validated payload of all rows; throws with a message the form shows.
+      function collectSourceRows() {
+        const seen = new Set();
+        return [...sourcesList.querySelectorAll(".source-row")].map((row) => {
+          const src = row.readSource();
+          if (!/^[a-z0-9][a-z0-9_-]{0,30}$/.test(src.id)) {
+            throw new Error(`Invalid event source id '${src.id}' (lowercase letters, digits, - or _, max 31).`);
+          }
+          if (seen.has(src.id)) throw new Error(`Duplicate event source id '${src.id}'.`);
+          seen.add(src.id);
+          return src;
+        });
+      }
+
+      // A tenant without explicit sources shows its flat primary source as the first row (id katrina / kt).
+      function legacySourceFromForm(t) {
+        let cfgParsed = {};
+        try {
+          const v = JSON.parse(fSourceConfig.value.trim() || "{}");
+          if (v && typeof v === "object" && !Array.isArray(v)) cfgParsed = v;
+        } catch {}
+        const saved = (t && t.source_config) || {};
+        const cfg = { ...cfgParsed };
+        if (fKtOrgId.value.trim()) cfg.org_id = fKtOrgId.value.trim();
+        if (saved.has_bearer_token) {
+          cfg.has_bearer_token = true;
+          cfg.bearer_token = saved.bearer_token;
+        }
+        return {
+          id: fSourceType.value === "katrina" ? "katrina" : "kt",
+          type: fSourceType.value,
+          enabled: true,
+          base_url: fBaseUrl.value.trim(),
+          srktunnus: fSrktunnus.value.trim() || null,
+          srknimi: fSrknimi.value.trim() || null,
+          has_tunnus: Boolean(t && t.has_tunnus),
+          tunnus_masked: (t && t.tunnus_masked) || "",
+          paaryhma: fPaaryhma.value.trim() || null,
+          events_endpoint: fEventsEndpoint.value.trim() || "lehteen.php",
+          groups_endpoint: fGroupsEndpoint.value.trim() || "paaryhmat.php",
+          mock_mode: fMockMode.value,
+          source_config: cfg,
+        };
+      }
+
+      sourcesList.addEventListener("input", () => { sourcesTouched = true; });
+      sourcesList.addEventListener("change", () => { sourcesTouched = true; });
+      addSourceBtn.addEventListener("click", () => {
+        sourcesTouched = true;
+        sourcesList.appendChild(buildSourceRow({ type: "katrina", enabled: true, mock_mode: "auto", events_endpoint: "lehteen.php", groups_endpoint: "paaryhmat.php" }));
+      });
+
       function openCreateModal() {
         editingTenantId = null;
         tenantDialogTitle.textContent = "Add Tenant";
@@ -1411,6 +1628,9 @@
         fMcpEnabled.checked = true;
         fEnabled.checked = true;
         fIsDefault.checked = false;
+        sourcesTouched = false;
+        editingHasExplicitSources = false;
+        renderSourceRows([]);
         tenantDialog.showModal();
         fId.focus();
       }
@@ -1456,6 +1676,9 @@
         fMcpEnabled.checked = t.mcp_enabled !== false;
         fEnabled.checked = Boolean(t.enabled);
         fIsDefault.checked = Boolean(t.is_default);
+        editingHasExplicitSources = (t.sources || []).length > 0;
+        sourcesTouched = false;
+        renderSourceRows(editingHasExplicitSources ? t.sources : [legacySourceFromForm(t)]);
         tenantDialog.showModal();
         fName.focus();
       }
@@ -1530,6 +1753,7 @@
               enabled: fEnabled.checked,
               is_default: fIsDefault.checked,
               public_url: fPublicUrl.value.trim() || null,
+              sources: collectSourceRows(),
               maps: {
                 enabled: fMapsEnabled.checked,
                 base_url: fMapsBaseUrl.value.trim(),
@@ -1565,6 +1789,9 @@
                 tenant: fMapsTenant.value.trim(),
               },
             };
+            if (editingHasExplicitSources || sourcesTouched) {
+              payload.sources = collectSourceRows();
+            }
             if (fTunnus.value !== "") {
               payload.tunnus = fTunnus.value;
             }

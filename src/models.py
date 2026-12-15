@@ -194,6 +194,7 @@ class HealthStatus(BaseModel):
     timestamp: str
     tenant_id: Optional[str] = None
     tenants_count: Optional[int] = None
+    sources: List[SourceHealthStatus] = Field(default_factory=list, description="Per enabled source of the tenant")
 
 
 class SyncResult(BaseModel):
@@ -202,6 +203,10 @@ class SyncResult(BaseModel):
     synced_at: str
     backend: str
     tenant_id: Optional[str] = None
+    sources: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Per enabled collection of the tenant: id, type, ok, events_count, error",
+    )
 
 
 # --- Multi-Tenant & Admin Models ---
@@ -222,12 +227,97 @@ class MapsAdminView(BaseModel):
     tenant: str = ""
 
 
+SOURCE_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,30}$"
+
+
+class SourceConfig(BaseModel):
+    """One event source (collection) of a tenant (parish). A tenant may have several, each with its own
+    credentials. `type` is a plain string checked against the adapter registry (sources.py), so new source
+    types can be added there without touching this model."""
+    id: str = Field(..., pattern=SOURCE_ID_PATTERN, description="Slug unique within the tenant, e.g. 'katrina' or 'kt'")
+    type: str = Field(..., description="Adapter type, one of the registered source types (e.g. 'katrina', 'kirkon-tapahtumat')")
+    enabled: bool = True
+    horizon_days: Optional[int] = Field(None, ge=1, le=366, description="Optional override of how many days ahead this collection typically covers")
+    base_url: str = ""
+    srktunnus: Optional[str] = None
+    srknimi: Optional[str] = None
+    tunnus: str = Field("", description="Katrina www-module token (secret)")
+    paaryhma: Optional[str] = None
+    events_endpoint: str = "lehteen.php"
+    groups_endpoint: str = "paaryhmat.php"
+    mock_mode: Literal["auto", "always", "never"] = "auto"
+    source_config: Dict[str, Any] = Field(default_factory=dict, description="Kirkon tapahtumat settings: bearer_token (secret), org_id, params, headers")
+
+
+class SourceAdminView(BaseModel):
+    id: str
+    type: str
+    enabled: bool = True
+    horizon_days: Optional[int] = None
+    live: bool = False
+    sync_status: Optional[str] = None
+    last_sync: Optional[str] = None
+    last_error: Optional[str] = None
+    base_url: str = ""
+    srktunnus: Optional[str] = None
+    srknimi: Optional[str] = None
+    has_tunnus: bool = False
+    tunnus_masked: str = ""
+    paaryhma: Optional[str] = None
+    events_endpoint: str = "lehteen.php"
+    groups_endpoint: str = "paaryhmat.php"
+    mock_mode: Literal["auto", "always", "never"] = "auto"
+    source_config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SourceHorizon(BaseModel):
+    typical_days: Optional[int] = Field(None, description="How many days ahead the collection typically covers; null = longer and varies")
+    first_event: Optional[str] = None
+    last_event: Optional[str] = None
+
+
+class SourceCollection(BaseModel):
+    """One event collection of a tenant, as listed by GET /api/v1/sources."""
+    id: str
+    type: str
+    label: str
+    default: bool = False
+    enabled: bool = True
+    live: bool = False
+    horizon: SourceHorizon = Field(default_factory=SourceHorizon)
+    event_count: int = 0
+    last_sync: Optional[str] = None
+    last_error: Optional[str] = None
+
+
+class SourceSummary(BaseModel):
+    """Cheap per-collection view for tenant lists and discovery (no event measurement)."""
+    id: str
+    type: str
+    label: str
+    live: bool = False
+    default: bool = False
+
+
+class SourceHealthStatus(BaseModel):
+    id: str
+    type: str
+    state: Literal["ok", "failing", "not_configured", "mock"]
+    reachable: bool
+    last_error: Optional[str] = None
+    events_count: int = 0
+
+
 class TenantConfig(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
     name: str
     source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
     maps: MapsConfig = Field(default_factory=MapsConfig)
+    sources: List[SourceConfig] = Field(
+        default_factory=list,
+        description="Explicit event sources. Empty = legacy single source from the flat fields above.",
+    )
     base_url: str
     srktunnus: Optional[str] = None
     srknimi: Optional[str] = None
@@ -261,6 +351,7 @@ class TenantPublicInfo(BaseModel):
 class MyTenantInfo(TenantPublicInfo):
     parish: str = Field(description="Parish slug used in Tunnus groups (parish/<parish>/...)")
     supports_maps: bool = False
+    sources: List[SourceSummary] = Field(default_factory=list, description="Event collections of the tenant with live/default flags")
 
 
 class TenantCreateRequest(BaseModel):
@@ -269,7 +360,8 @@ class TenantCreateRequest(BaseModel):
     source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
     maps: Optional[MapsConfig] = Field(None, description="Per-tenant map settings; independent of source_type")
-    base_url: str = Field(..., min_length=1, description="Event source base URL")
+    sources: List[SourceConfig] = Field(default_factory=list, description="Event sources; when given, they replace the flat source fields")
+    base_url: str = Field(..., min_length=1, description="Event source base URL (legacy primary source)")
     srktunnus: Optional[str] = Field(None, max_length=64, description="Katrina organization unit ID (e.g. 'srk')")
     srknimi: Optional[str] = Field(None, max_length=64, description="Katrina parish URL name (e.g. 'riihimaki')")
     tunnus: str = Field("", description="Katrina www-module API token (?tunnus=...)")
@@ -292,6 +384,7 @@ class TenantUpdateRequest(BaseModel):
     source_type: Optional[Literal["katrina", "kirkon-tapahtumat", "linked-events"]] = None
     source_config: Optional[Dict[str, Any]] = None
     maps: Optional[MapsConfig] = Field(None, description="Map settings; an empty bearer_token keeps the existing one")
+    sources: Optional[List[SourceConfig]] = Field(None, description="Replaces the event sources when given; empty secrets keep the existing ones per source id")
     base_url: Optional[str] = Field(None, min_length=1)
     srktunnus: Optional[str] = Field(None, max_length=64)
     srknimi: Optional[str] = Field(None, max_length=64)
@@ -316,6 +409,7 @@ class TenantAdminView(BaseModel):
     source_type: Literal["katrina", "kirkon-tapahtumat", "linked-events"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
     maps: MapsAdminView = Field(default_factory=MapsAdminView)
+    sources: List[SourceAdminView] = Field(default_factory=list, description="Explicit sources (secrets masked); empty = legacy flat source")
     base_url: str
     srktunnus: Optional[str] = None
     srknimi: Optional[str] = None
@@ -353,3 +447,4 @@ class TenantTestResult(BaseModel):
     sample_events: List[str] = []
     response_time_ms: Optional[float] = None
     error: Optional[str] = None
+    sources: List[Dict[str, Any]] = Field(default_factory=list, description="Per enabled source: id, type, ok, reachable, events_count, error")

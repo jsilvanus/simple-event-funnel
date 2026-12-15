@@ -34,6 +34,10 @@ tags:
     description: Tunnus Service Discovery -manifesti ja metatiedot
   - name: System
     description: Terveystarkistukset ja järjestelmän tila
+  - name: Sources
+    description: Vuokralaisen tapahtumalähteet (kokoelmat) ja niiden tila
+  - name: Sync
+    description: Välimuistin synkronointi lähteittäin
 
 paths:
   /api/v1/events:
@@ -46,6 +50,7 @@ paths:
         Tulokset tallennetaan välimuistiin (TTL 10 min).
       operationId: listEvents
       parameters:
+        - $ref: '#/components/parameters/SourceQuery'
         - name: start_date
           in: query
           description: Alkupäivä ISO 8601 muodossa (YYYY-MM-DD). Oletus on kuluva päivä.
@@ -130,6 +135,7 @@ paths:
         jotka voidaan lisätä yhdellä klikkauksella Canva-esityksen tekstilaatikoihin.
       operationId: getEventById
       parameters:
+        - $ref: '#/components/parameters/SourceQuery'
         - name: id
           in: path
           required: true
@@ -149,6 +155,124 @@ paths:
         '502':
           $ref: '#/components/responses/KatrinaGatewayError'
 
+  /api/v1/sources:
+    get:
+      tags:
+        - Sources
+      summary: Vuokralaisen tapahtumalähteet (kokoelmat) ja niiden tila
+      description: |
+        Listaa vuokralaisen tapahtumakokoelmat. Jokainen lähde on oma kokoelmansa; kokoelmia ei yhdistetä.
+        `live` on tosi, kun lähde on käytössä, sen tunnukset ovat kunnossa ja viimeisin synkronointi ei epäonnistunut.
+        Katrina ilman web-moduulia (paikkamerkki) ei ole live. `horizon.typical_days` on tyypillinen
+        ennakointiaika (Kirkon tapahtumat 7 päivää, Katrina `null` = vaihtelee); `horizon_days` voi ylikirjoittaa sen.
+        `event_count`, `first_event` ja `last_event` lasketaan välimuistissa olevista tapahtumista.
+        Käytössä olemattomat lähteet listataan arvolla `enabled: false`, `live: false`.
+      operationId: listSourceCollections
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          description: Vuokralaisen tunnus (oletusvuokralainen, jos puuttuu)
+          schema:
+            type: string
+            example: "riihimaki"
+      responses:
+        '200':
+          description: Vuokralaisen kokoelmat
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SourceCollection'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/sync:
+    post:
+      tags:
+        - Sync
+      summary: Synkronoi välimuisti lähteittäin
+      description: |
+        Ilman `source`-parametria synkronoi jokaisen käytössä olevan lähteen erikseen: yhden lähteen virhe
+        ei vaikuta muihin, ja `sources`-listassa on kunkin lähteen oma tulos. Kenttä `events_count` ja `status`
+        kuvaavat oletuskokoelmaa. Kun `source` on annettu, vain se synkronoidaan ja sen virhe palautetaan virheenä.
+      operationId: triggerSync
+      parameters:
+        - name: all
+          in: query
+          required: false
+          description: Synkronoi kaikki käytössä olevat vuokralaiset
+          schema:
+            type: boolean
+            default: false
+        - name: tenant
+          in: query
+          required: false
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Synkronoinnin tulos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncResult'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '502':
+          $ref: '#/components/responses/KatrinaGatewayError'
+
+  /api/v1/sync/status:
+    get:
+      tags:
+        - Sync
+      summary: Valimuistin synkronointitila kokoelmittain
+      operationId: getSyncStatus
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Synkronoinnin tila (oletuskokoelma tai `source`)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tenant_id:
+                    type: string
+                  backend:
+                    type: string
+                    enum: [postgresql, in-memory]
+                  connected:
+                    type: boolean
+                  last_sync:
+                    type: string
+                    format: date-time
+                    nullable: true
+                  status:
+                    type: string
+                    enum: [success, error, idle, healthy, degraded]
+                  item_count:
+                    type: integer
+                  error:
+                    type: string
+                    nullable: true
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
   /api/v1/categories:
     get:
       tags:
@@ -156,6 +280,8 @@ paths:
       summary: Hae saatavilla olevat kategoriat ja pääryhmät
       description: Palauttaa Katrinan tapahtumista ja pääryhmistä kootun luettelon suodatusta varten.
       operationId: listCategories
+      parameters:
+        - $ref: '#/components/parameters/SourceQuery'
       responses:
         '200':
           description: Kategoriat ja pääryhmät
@@ -171,6 +297,8 @@ paths:
       summary: Hae saatavilla olevat tilat ja toimipaikat
       description: Palauttaa seurakunnan tilat, osoitteet ja julkiset nimet suodatusvalikoita varten.
       operationId: listVenues
+      parameters:
+        - $ref: '#/components/parameters/SourceQuery'
       responses:
         '200':
           description: Tilat ja toimipaikat
@@ -189,6 +317,7 @@ paths:
         jota käytetään Canva Bulk Create / Autofill -toiminnoissa (esim. viikkoilmoitustaulukot ja lehtitaulukot).
       operationId: getCanvaUpcomingEventsTable
       parameters:
+        - $ref: '#/components/parameters/SourceQuery'
         - name: start_date
           in: query
           required: false
@@ -355,6 +484,7 @@ paths:
         yhden tapahtuman tiedot diassa oleviin paikkamerkkeihin (Otsikko, Päiväys, Kellonaika, Paikka, Kuvaus, Puhuja/Esiintyjät).
       operationId: getCanvaSingleEventTable
       parameters:
+        - $ref: '#/components/parameters/SourceQuery'
         - name: id
           in: path
           required: true
@@ -412,6 +542,20 @@ paths:
                 $ref: '#/components/schemas/HealthStatus'
 
 components:
+  parameters:
+    SourceQuery:
+      name: source
+      in: query
+      required: false
+      description: |
+        Tapahtumakokoelma (lähteen id, ks. `GET /api/v1/sources`). Puuttuessa käytetään vuokralaisen
+        oletuskokoelmaa (ensimmäinen käytössä oleva lähde). Tuntematon tai pois käytöstä oleva lähde antaa 404.
+        Tapahtumien tunnukset ovat lähteen omia tunnuksia, eivätkä ne ole yhdistettyjä eri lähteiden välillä.
+      schema:
+        type: string
+        pattern: '^[a-z0-9][a-z0-9_-]{0,30}$'
+        example: "kt"
+    
   securitySchemes:
     TunnusBearerAuth:
       type: http
@@ -441,6 +585,13 @@ components:
             status: 404
             code: EVENT_NOT_FOUND
             message: "Tapahtumaa tunnisteella '9999' ei löydy Katrinasta."
+
+    UnauthorizedError:
+      description: Vaadittu Tunnus-tunnistautuminen puuttuu tai ei kelpaa vuokralaiselle
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
 
     KatrinaGatewayError:
       description: Katrinan www-moduuli ei vastaa tai palautti virheen
@@ -829,6 +980,138 @@ components:
           type: string
           format: date-time
           example: "2026-04-12T07:15:30Z"
+        sources:
+          type: array
+          description: Vuokralaisen käytössä olevat tapahtumakokoelmat, yksi per lähde.
+          items:
+            $ref: '#/components/schemas/SourceHealth'
+
+    SourceHealth:
+      type: object
+      required: [id, type, state, reachable, events_count]
+      properties:
+        id:
+          type: string
+          example: "kt"
+        type:
+          type: string
+          description: Lähteen tyyppi (rekisteröity adapteri), esim. katrina tai kirkon-tapahtumat
+          example: "kirkon-tapahtumat"
+        state:
+          type: string
+          enum: [ok, failing, not_configured, mock]
+        reachable:
+          type: boolean
+        last_error:
+          type: string
+          nullable: true
+        events_count:
+          type: integer
+          example: 42
+
+    SourceHorizon:
+      type: object
+      properties:
+        typical_days:
+          type: integer
+          nullable: true
+          description: Tyypillinen ennakointiaika päivinä; null = pidempi ja vaihteleva
+          example: 7
+        first_event:
+          type: string
+          format: date-time
+          nullable: true
+        last_event:
+          type: string
+          format: date-time
+          nullable: true
+
+    SourceCollection:
+      type: object
+      required: [id, type, label, default, enabled, live, horizon, event_count]
+      properties:
+        id:
+          type: string
+          example: "kt"
+        type:
+          type: string
+          example: "kirkon-tapahtumat"
+        label:
+          type: string
+          example: "Kirkon tapahtumat"
+        default:
+          type: boolean
+          description: Oletuskokoelma (ensimmäinen käytössä oleva lähde)
+        enabled:
+          type: boolean
+        live:
+          type: boolean
+          description: Käytössä, konfiguroitu eikä viimeisin synkronointi epäonnistunut
+        horizon:
+          $ref: '#/components/schemas/SourceHorizon'
+        event_count:
+          type: integer
+        last_sync:
+          type: string
+          format: date-time
+          nullable: true
+        last_error:
+          type: string
+          nullable: true
+
+    SourceSummary:
+      type: object
+      description: Kevyt kokoelmakuvaus vuokralaislistoissa ja discovery-manifestissa
+      required: [id, type, label, live, default]
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+        label:
+          type: string
+        live:
+          type: boolean
+        default:
+          type: boolean
+
+    SyncResult:
+      type: object
+      required: [status, events_count, synced_at, backend]
+      properties:
+        status:
+          type: string
+          enum: [ok, partial, error]
+          description: Oletuskokoelman tila (tai kaikkien lähteiden yhteenveto, kun source on puuttuu)
+        events_count:
+          type: integer
+        synced_at:
+          type: string
+          format: date-time
+        backend:
+          type: string
+          enum: [postgresql, in-memory]
+        tenant_id:
+          type: string
+          nullable: true
+        sources:
+          type: array
+          description: Jokaisen käytössä olevan kokoelman oma tulos
+          items:
+            type: object
+            required: [id, type, ok, events_count]
+            properties:
+              id:
+                type: string
+              type:
+                type: string
+              ok:
+                type: boolean
+              events_count:
+                type: integer
+              error:
+                type: string
+                nullable: true
 
     ErrorResponse:
       type: object

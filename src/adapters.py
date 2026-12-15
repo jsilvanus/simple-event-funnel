@@ -22,6 +22,12 @@ class EventSourceAdapter(ABC):
 
     source_type: str = "base"
 
+    @property
+    def is_configured(self) -> bool:
+        """Whether the source has the credentials/endpoint it needs to serve real events. A configured
+        source counts as live unless its latest sync failed (see sources.py / main.py)."""
+        return True
+
     @abstractmethod
     async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
         """Fetches and normalizes events, returning (normalized_events, optional_raw_items)."""
@@ -43,6 +49,16 @@ class EventSourceAdapter(ABC):
         """Returns True if this adapter instance's config still matches the given TenantConfig."""
 
 
+def _is_katrina_placeholder(tenant: TenantConfig) -> bool:
+    host = tenant.base_url.strip().lower()
+    return (
+        host.startswith("https://www.katrina.fi")
+        and not (tenant.srktunnus or "").strip()
+        and not (tenant.srknimi or "").strip()
+        and not (tenant.tunnus or "").strip()
+    )
+
+
 class KatrinaAdapter(EventSourceAdapter):
     """Adapter for M&V Software Katrina Kirkko-ERP www-module."""
 
@@ -51,6 +67,13 @@ class KatrinaAdapter(EventSourceAdapter):
     def __init__(self, tenant: TenantConfig):
         self.tenant_id = tenant.id
         self.client = KatrinaClient.from_tenant(tenant)
+        self._is_placeholder = _is_katrina_placeholder(tenant)
+
+    @property
+    def is_configured(self) -> bool:
+        """False for a placeholder (www.katrina.fi default URL without srktunnus/srknimi/tunnus: the parish
+        has no Katrina web module yet) and whenever no token is set."""
+        return self.client.is_configured and not self._is_placeholder
 
     def matches_tenant(self, tenant: TenantConfig) -> bool:
         return (
@@ -62,6 +85,7 @@ class KatrinaAdapter(EventSourceAdapter):
             and self.client.default_paaryhma == (tenant.paaryhma or None)
             and self.client.mock_mode == tenant.mock_mode
             and self.client.tenant_name == tenant.name
+            and self._is_placeholder == _is_katrina_placeholder(tenant)
         )
 
     async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:

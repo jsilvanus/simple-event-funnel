@@ -6,7 +6,7 @@ import logging
 from pathlib import Path as FilePath
 from contextlib import asynccontextmanager
 from datetime import datetime, date, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from fastapi import FastAPI, HTTPException, Query, Path, Header, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -15,9 +15,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from .models import (
     PaginatedEventList,
     EventDetail,
-    EventSource,
     EventSummary,
-    UPSTREAM_LABELS,
     CategoryList,
     VenueList,
     VenueItem,
@@ -37,10 +35,32 @@ from .models import (
     TenantTestResult,
     MapsAdminView,
     MapsConfig,
+    SourceConfig,
+    SourceAdminView,
+    SourceHealthStatus,
+    SourceCollection,
+    SourceHorizon,
+    SourceSummary,
 )
-from .katrina_client import mask_token, parse_katrina_base_url
+from .katrina_client import mask_token, parse_katrina_base_url, redact_error
 from .adapters import EventSourceAdapter, HELSINKI_TZ, LinkedEventsAdapter, create_adapter
 from .linked_events import LinkedEventWrite, LinkedEventsError
+from .sources import (
+    SOURCE_QUERY_PARAM,
+    configured_sources,
+    default_source,
+    effective_sources,
+    event_source_for,
+    find_event,
+    is_registered_type,
+    legacy_source,
+    primary_source,
+    resolve_source,
+    source_type_label,
+    source_typical_days,
+    source_view,
+    storage_key,
+)
 from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
@@ -57,7 +77,8 @@ from .mcp import (
 
 logger = logging.getLogger("simple-event-funnel")
 
-# Per-tenant EventSourceAdapter and L1 cache stores
+# Per-collection EventSourceAdapter and L1 cache stores, keyed by storage key:
+# '<tenant>' for legacy tenants, '<tenant>/<source>' for tenants with explicit sources.
 _tenant_adapters: Dict[str, EventSourceAdapter] = {}
 _l1_cache: Dict[str, List[EventDetail]] = {}
 _l1_timestamps: Dict[str, datetime] = {}
@@ -66,37 +87,85 @@ L1_CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "120"))
 ADMIN_HTML_PATH = FilePath(__file__).resolve().parent / "static" / "admin.html"
 
 
-def get_event_adapter(tenant: TenantConfig) -> EventSourceAdapter:
-    """Returns a cached or freshly constructed EventSourceAdapter for the given tenant."""
-    adapter = _tenant_adapters.get(tenant.id)
-    if adapter is None or not adapter.matches_tenant(tenant):
-        adapter = create_adapter(tenant)
-        _tenant_adapters[tenant.id] = adapter
+def get_source_adapter(tenant: TenantConfig, source: SourceConfig) -> EventSourceAdapter:
+    """Returns a cached or freshly constructed adapter for one collection of the tenant."""
+    key = storage_key(tenant, source)
+    view = source_view(tenant, source)
+    adapter = _tenant_adapters.get(key)
+    if adapter is None or not adapter.matches_tenant(view):
+        adapter = create_adapter(view)
+        _tenant_adapters[key] = adapter
     return adapter
 
 
+def get_client_for(tenant: TenantConfig, source: Optional[SourceConfig] = None) -> EventSourceAdapter:
+    """Adapter of `source`; default: the tenant's primary source (health, and main groups where no collection is named)."""
+    return get_source_adapter(tenant, source or primary_source(tenant))
+
+
+def get_event_adapter(tenant: TenantConfig, source: Optional[SourceConfig] = None) -> EventSourceAdapter:
+    """Adapter of `source`, default the tenant's primary source (alias of get_client_for)."""
+    return get_client_for(tenant, source)
+
+
 def invalidate_tenant_cache(tenant_id: str) -> None:
-    _tenant_adapters.pop(tenant_id, None)
-    _l1_cache.pop(tenant_id, None)
-    _l1_timestamps.pop(tenant_id, None)
+    """Clears every collection of the tenant: its own key and all '<tenant>/<source>' keys."""
+    def _owned(key: str) -> bool:
+        return key == tenant_id or key.startswith(tenant_id + "/")
+
+    for store in (_tenant_adapters, _l1_cache, _l1_timestamps):
+        for key in [k for k in store if _owned(k)]:
+            del store[key]
     for key in [k for k in _map_svg_cache if k[0] == tenant_id]:
         del _map_svg_cache[key]
 
 
-def event_source_for(tenant: TenantConfig) -> EventSource:
-    """Source label parts for events served from this tenant, e.g. Katrina + Riihimäki."""
-    return EventSource(
-        id=tenant.id,
-        upstream=tenant.source_type,
-        upstream_label=UPSTREAM_LABELS.get(tenant.source_type, tenant.source_type),
-        tenant=tenant.id,
-        tenant_label=tenant.name,
-    )
-
-
 def discovery_sources(tenants: List[TenantConfig]) -> List[Dict[str, str]]:
-    """Every source SiEvE serves, advertised in discovery metadata.sources so clients can label events."""
-    return [event_source_for(t).model_dump() for t in tenants]
+    """Every event collection SiEvE serves (one entry per tenant source), advertised in discovery metadata.sources
+    so clients can label events."""
+    out: List[Dict[str, str]] = []
+    for t in tenants:
+        for src in effective_sources(t):
+            out.append({**event_source_for(t, src).model_dump(), "source_id": src.id})
+    return out
+
+
+async def source_status(tenant: TenantConfig, source: SourceConfig) -> Dict[str, Any]:
+    """Configured, failing (latest sync of this collection) and last-sync facts for one collection. No event fetch."""
+    try:
+        configured = bool(get_source_adapter(tenant, source).is_configured)
+    except ValueError:
+        configured = False  # unregistered source type
+    info = await db_manager.get_sync_status(tenant_id=storage_key(tenant, source))
+    failing = info.get("status") in ("error", "degraded")
+    return {
+        "configured": configured,
+        "failing": failing,
+        "last_sync": info.get("last_sync"),
+        "last_error": info.get("error") if failing else None,
+        "sync_status": info.get("status"),
+    }
+
+
+async def source_live(tenant: TenantConfig, source: SourceConfig, status: Optional[Dict[str, Any]] = None) -> bool:
+    """A collection is live when it is enabled, configured, and its latest sync did not fail."""
+    st = status or await source_status(tenant, source)
+    return bool(source.enabled and st["configured"] and not st["failing"])
+
+
+async def tenant_sources_summary(tenant: TenantConfig) -> List[SourceSummary]:
+    """Collections of the tenant with live/default flags (cheap: no event measurement)."""
+    default = default_source(tenant)
+    out: List[SourceSummary] = []
+    for src in configured_sources(tenant):
+        out.append(SourceSummary(
+            id=src.id,
+            type=src.type,
+            label=source_type_label(src.type),
+            live=await source_live(tenant, src),
+            default=default is not None and src.id == default.id,
+        ))
+    return out
 
 
 MAP_ENDPOINTS = ["/api/v1/maps", "/api/v1/maps/{slug}/{date}/{zoom}.svg", "/api/v1/canva/table/maps"]
@@ -121,6 +190,19 @@ async def discovery_map_views(tenants: List[TenantConfig]) -> List[Dict[str, Any
             logger.warning("Map views unavailable for discovery (tenant=%s): %s", t.id, exc)
         out.append({"tenant": t.id, "name": t.name, "views": views})
     return out
+
+
+async def _discovery_tenant_entries(tenants: List[TenantConfig]) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for t in tenants:
+        entries.append({
+            "id": t.id,
+            "name": t.name,
+            "source_type": t.source_type,
+            "is_default": t.is_default,
+            "sources": [s.model_dump() for s in await tenant_sources_summary(t)],
+        })
+    return entries
 
 
 async def build_discovery_registration_payload() -> Dict[str, Any]:
@@ -149,7 +231,7 @@ async def build_discovery_registration_payload() -> Dict[str, Any]:
             "database": "PostgreSQL 16",
             "sync_interval_seconds": 600,
             "default_tenant": default_t.id if default_t else "riihimaki",
-            "tenants": [{"id": t.id, "name": t.name, "source_type": t.source_type, "is_default": t.is_default} for t in all_tenants],
+            "tenants": await _discovery_tenant_entries(all_tenants),
             "sources": discovery_sources(all_tenants),
             **({"maps": {"endpoints": MAP_ENDPOINTS, "tenants": await discovery_map_views(all_tenants)}} if map_tenants else {}),
             "mcp": {
@@ -181,7 +263,10 @@ async def lifespan(app: FastAPI):
         if not t.enabled:
             continue
         try:
-            await sync_events_from_upstream(t)
+            result = await sync_collections(t)
+            for outcome in result["sources"]:
+                if not outcome["ok"]:
+                    logger.warning("Initial upstream sync warning for tenant=%s source=%s: %s", t.id, outcome["id"], outcome["error"])
         except Exception as exc:
             logger.warning("Initial upstream sync warning for tenant=%s: %s", t.id, exc)
     discovery_client.start(build_discovery_registration_payload)
@@ -250,36 +335,96 @@ async def require_admin(
     return await authenticate_admin(x_admin_token, authorization)
 
 
-async def sync_events_from_upstream(tenant: TenantConfig) -> List[EventDetail]:
-    """Fetches and normalizes events via the tenant's EventSourceAdapter, and persists to PostgreSQL and L1."""
-    adapter = get_event_adapter(tenant)
-    normalized, raw_items = await adapter.fetch_events()
-    await db_manager.save_events(normalized, raw_items, tenant_id=tenant.id)
+async def sync_events_from_upstream(tenant: TenantConfig, source: SourceConfig) -> List[EventDetail]:
+    """Fetches one collection from its upstream, persists it and refreshes its L1 cache.
+    A failure is recorded for this collection only (its sync status) and re-raised."""
+    key = storage_key(tenant, source)
+    adapter = get_source_adapter(tenant, source)
+    try:
+        normalized, raw_items = await adapter.fetch_events()
+    except Exception as exc:
+        message = redact_error(str(exc))
+        logger.warning("Sync failed for collection '%s' (tenant=%s): %s", source.id, tenant.id, message)
+        await db_manager.save_sync_error(tenant_id=key, error_message=message)
+        raise
 
-    _l1_cache[tenant.id] = normalized
-    _l1_timestamps[tenant.id] = datetime.now()
+    await db_manager.save_events(normalized, raw_items, tenant_id=key)
+    _l1_cache[key] = normalized
+    _l1_timestamps[key] = datetime.now()
     return normalized
 
 
-async def get_all_normalized_events(tenant: TenantConfig) -> List[EventDetail]:
+async def sync_all_sources(tenant: TenantConfig) -> List[Dict[str, Any]]:
+    """Syncs every enabled collection independently; one failing collection does not affect the others."""
+    async def _one(src: SourceConfig) -> Dict[str, Any]:
+        try:
+            events = await sync_events_from_upstream(tenant, src)
+            return {"id": src.id, "type": src.type, "ok": True, "events_count": len(events), "error": None}
+        except Exception as exc:
+            return {"id": src.id, "type": src.type, "ok": False, "events_count": 0, "error": redact_error(str(exc))}
+
+    return list(await asyncio.gather(*(_one(src) for src in effective_sources(tenant))))
+
+
+async def sync_collections(tenant: TenantConfig, source: Optional[SourceConfig] = None) -> Dict[str, Any]:
+    """Sync shared by POST /sync, the admin sync and MCP sync_tenant.
+
+    With a source: that collection only, and its failure is raised (as before). Without: every enabled
+    collection; top-level status and events_count describe the default collection (the only one for legacy
+    tenants), `sources` lists each collection's own result."""
+    if source is not None:
+        events = await sync_events_from_upstream(tenant, source)
+        return {
+            "status": "ok",
+            "events_count": len(events),
+            "sources": [{"id": source.id, "type": source.type, "ok": True, "events_count": len(events), "error": None}],
+        }
+
+    outcomes = await sync_all_sources(tenant)
+    failed = [o for o in outcomes if not o["ok"]]
+    if not failed:
+        status = "ok"
+    elif len(failed) == len(outcomes):
+        status = "error"
+    else:
+        status = "partial"
+    default = default_source(tenant)
+    default_outcome = next((o for o in outcomes if default is not None and o["id"] == default.id), None)
+    return {
+        "status": status,
+        "events_count": default_outcome["events_count"] if default_outcome else 0,
+        "sources": outcomes,
+    }
+
+
+async def cached_events_only(tenant: TenantConfig, source: SourceConfig) -> List[EventDetail]:
+    """Cached events of one collection (L1, then PostgreSQL / memory) without triggering an upstream fetch."""
+    key = storage_key(tenant, source)
+    if key in _l1_cache:
+        return _l1_cache[key]
+    return await db_manager.get_all_events(tenant_id=key)
+
+
+async def get_all_normalized_events(tenant: TenantConfig, source: SourceConfig) -> List[EventDetail]:
     """
-    Returns normalized events for a tenant with multi-tier caching:
+    Returns normalized events of one collection with multi-tier caching:
     1. L1 in-memory cache (< L1_CACHE_TTL_SECONDS)
     2. PostgreSQL cache
-    3. Live Katrina fetch fallback
+    3. Live upstream fetch fallback
     """
+    key = storage_key(tenant, source)
     now = datetime.now()
-    ts = _l1_timestamps.get(tenant.id)
-    if ts and (now - ts).total_seconds() < L1_CACHE_TTL_SECONDS and tenant.id in _l1_cache:
-        return _l1_cache[tenant.id]
+    ts = _l1_timestamps.get(key)
+    if ts and (now - ts).total_seconds() < L1_CACHE_TTL_SECONDS and key in _l1_cache:
+        return _l1_cache[key]
 
-    pg_events = await db_manager.get_all_events(tenant_id=tenant.id)
+    pg_events = await db_manager.get_all_events(tenant_id=key)
     if pg_events:
-        _l1_cache[tenant.id] = pg_events
-        _l1_timestamps[tenant.id] = now
+        _l1_cache[key] = pg_events
+        _l1_timestamps[key] = now
         return pg_events
 
-    return await sync_events_from_upstream(tenant)
+    return await sync_events_from_upstream(tenant, source)
 
 
 def _to_maps_admin_view(maps: MapsConfig) -> MapsAdminView:
@@ -299,6 +444,9 @@ def _sanitize_source_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(out.get("bearer_token"), str) and out["bearer_token"]:
         out["has_bearer_token"] = True
         out["bearer_token"] = mask_token(out["bearer_token"])
+    if isinstance(out.get("api_key"), str) and out["api_key"]:  # Linked Events write key
+        out["has_api_key"] = True
+        out["api_key"] = mask_token(out["api_key"])
     if isinstance(out.get("headers"), dict):
         sanitized_headers = dict(out["headers"])
         for hk, hv in list(sanitized_headers.items()):
@@ -308,13 +456,124 @@ def _sanitize_source_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _to_admin_view(t: TenantConfig, sync_info: Dict[str, Any], client_health: Dict[str, Any]) -> TenantAdminView:
+def _to_source_admin_view(src: SourceConfig) -> SourceAdminView:
+    return SourceAdminView(
+        id=src.id,
+        type=src.type,
+        enabled=src.enabled,
+        horizon_days=src.horizon_days,
+        base_url=src.base_url,
+        srktunnus=src.srktunnus,
+        srknimi=src.srknimi,
+        has_tunnus=bool(src.tunnus),
+        tunnus_masked=mask_token(src.tunnus),
+        paaryhma=src.paaryhma,
+        events_endpoint=src.events_endpoint,
+        groups_endpoint=src.groups_endpoint,
+        mock_mode=src.mock_mode,
+        source_config=_sanitize_source_config(src.source_config),
+    )
+
+
+def _normalize_source(src: SourceConfig) -> SourceConfig:
+    """Trims and normalizes a submitted source; takes srktunnus/srknimi from a Katrina URL when missing."""
+    base_url = src.base_url.strip().rstrip("/")
+    srktunnus = (src.srktunnus or "").strip() or None
+    srknimi = (src.srknimi or "").strip() or None
+    if src.type == "katrina" and (not srktunnus or not srknimi):
+        parsed_unit, parsed_name = parse_katrina_base_url(base_url)
+        srktunnus = srktunnus or parsed_unit
+        srknimi = srknimi or parsed_name
+    return src.model_copy(update={
+        "base_url": base_url,
+        "srktunnus": srktunnus,
+        "srknimi": srknimi,
+        "paaryhma": (src.paaryhma or "").strip() or None,
+        "events_endpoint": src.events_endpoint.strip().lstrip("/"),
+        "groups_endpoint": src.groups_endpoint.strip().lstrip("/"),
+        "source_config": {k: v for k, v in (src.source_config or {}).items() if k not in ("has_bearer_token", "has_api_key")},
+    })
+
+
+def _keep_source_secrets(src: SourceConfig, old: Optional[SourceConfig]) -> SourceConfig:
+    """Secrets are write-only: an empty value, or the masked value echoed back, keeps the stored secret of
+    the source with the same id."""
+    if old is None:
+        return src
+    tunnus = old.tunnus if (not src.tunnus or (old.tunnus and src.tunnus == mask_token(old.tunnus))) else src.tunnus
+    cfg = dict(src.source_config or {})
+    old_cfg = dict(old.source_config or {})
+    for secret_key in ("bearer_token", "api_key"):
+        old_secret = old_cfg.get(secret_key)
+        new_secret = cfg.get(secret_key)
+        if isinstance(old_secret, str) and old_secret and (not new_secret or new_secret == mask_token(old_secret)):
+            cfg[secret_key] = old_secret
+    headers = cfg.get("headers")
+    old_headers = old_cfg.get("headers")
+    if isinstance(headers, dict) and isinstance(old_headers, dict):
+        restored = {}
+        for k, v in headers.items():
+            old_v = old_headers.get(k)
+            restored[k] = old_v if isinstance(old_v, str) and old_v and v == mask_token(old_v) else v
+        cfg["headers"] = restored
+    return src.model_copy(update={"tunnus": tunnus, "source_config": cfg})
+
+
+async def _admin_source_views(tenant: TenantConfig) -> List[SourceAdminView]:
+    """Admin view of each explicit source, with its live state and sync status."""
+    views: List[SourceAdminView] = []
+    for src in tenant.sources:
+        view = _to_source_admin_view(src)
+        status = await source_status(tenant, src)
+        view.live = await source_live(tenant, src, status)
+        view.sync_status = status["sync_status"]
+        view.last_sync = status["last_sync"]
+        view.last_error = status["last_error"]
+        views.append(view)
+    return views
+
+
+def _prepare_sources(items: List[SourceConfig], previous: List[SourceConfig]) -> List[SourceConfig]:
+    """Normalizes submitted sources, keeps secrets per source id from `previous`, and rejects duplicate ids
+    and source types that have no registered adapter."""
+    by_id = {s.id: s for s in previous}
+    out: List[SourceConfig] = []
+    seen: set = set()
+    for item in items:
+        if item.id in seen:
+            raise HTTPException(status_code=400, detail=f"Duplicate event source id '{item.id}'.")
+        if not is_registered_type(item.type):
+            raise HTTPException(status_code=400, detail=f"Unknown event source type '{item.type}' for source '{item.id}'.")
+        seen.add(item.id)
+        out.append(_keep_source_secrets(_normalize_source(item), by_id.get(item.id)))
+    return out
+
+
+def _upstream_state(k_health: Dict[str, Any], sync_failing: bool) -> str:
+    configured = bool(k_health.get("configured", True))
+    if k_health.get("mock_mode"):
+        return "mock"
+    if not configured:
+        return "not_configured"
+    if not k_health.get("reachable", True) or sync_failing:
+        return "failing"
+    return "ok"
+
+
+def _to_admin_view(
+    t: TenantConfig,
+    sync_info: Dict[str, Any],
+    client_health: Dict[str, Any],
+    source_views: List[SourceAdminView],
+) -> TenantAdminView:
+    """Tenant admin view. sync_info describes the default collection."""
     return TenantAdminView(
         id=t.id,
         name=t.name,
         source_type=t.source_type,
         source_config=_sanitize_source_config(t.source_config),
         maps=_to_maps_admin_view(t.maps),
+        sources=source_views,
         base_url=t.base_url,
         srktunnus=t.srktunnus,
         srknimi=t.srknimi,
@@ -378,6 +637,7 @@ async def _accessible_tenants(token: Optional[str]) -> List[MyTenantInfo]:
             id=t.id, name=t.name, source_type=t.source_type, is_default=t.is_default,
             auth_mode=t.auth_mode, mcp_enabled=t.mcp_enabled, public_url=t.public_url,
             parish=tenant_parish(t), supports_maps=MapsClient(t).enabled,
+            sources=await tenant_sources_summary(t),
         ))
     return result
 
@@ -398,6 +658,62 @@ async def list_my_map_tenants(credentials: Optional[HTTPAuthorizationCredentials
 
 # --- Event Endpoints ---
 
+async def resolve_authorized_source(
+    source: Optional[str] = Query(
+        None,
+        alias=SOURCE_QUERY_PARAM,
+        description="Event collection (source id, see GET /api/v1/sources). Omitted = the tenant's default collection.",
+    ),
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+) -> SourceConfig:
+    """The event collection selected by ?source=; 404 for unknown or disabled ids."""
+    return resolve_source(tenant_cfg, source)
+
+
+@app.get("/api/v1/sources", response_model=List[SourceCollection], tags=["Events"])
+async def list_source_collections(tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant)):
+    """Event collections of the tenant: each source with its type, live state, default flag, typical horizon
+    and what is cached (event count, first and last event start, last sync and error).
+    Disabled sources are listed with enabled=false and live=false."""
+    default = default_source(tenant_cfg)
+    out: List[SourceCollection] = []
+    for src in configured_sources(tenant_cfg):
+        status = await source_status(tenant_cfg, src)
+        live = await source_live(tenant_cfg, src, status)
+        events: List[EventDetail] = []
+        if src.enabled:
+            events = await cached_events_only(tenant_cfg, src)
+            if not events and live:
+                events = await get_all_normalized_events(tenant_cfg, src)
+        first_event, last_event = _start_bounds(events)
+        out.append(SourceCollection(
+            id=src.id,
+            type=src.type,
+            label=source_type_label(src.type),
+            default=default is not None and default.id == src.id,
+            enabled=src.enabled,
+            live=live,
+            horizon=SourceHorizon(typical_days=source_typical_days(src), first_event=first_event, last_event=last_event),
+            event_count=len(events),
+            last_sync=status["last_sync"],
+            last_error=status["last_error"],
+        ))
+    return out
+
+
+def _start_bounds(events: List[EventDetail]) -> Tuple[Optional[str], Optional[str]]:
+    """Earliest and latest start_time of the events (ISO strings as stored), or (None, None)."""
+    parsed = []
+    for e in events:
+        try:
+            parsed.append((datetime.fromisoformat(e.start_time), e.start_time))
+        except ValueError:
+            continue
+    if not parsed:
+        return None, None
+    return min(parsed, key=lambda p: p[0])[1], max(parsed, key=lambda p: p[0])[1]
+
+
 @app.get("/api/v1/events", response_model=PaginatedEventList, tags=["Events"])
 async def list_events(
     start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
@@ -409,9 +725,10 @@ async def list_events(
     limit: int = Query(20, ge=1, le=100),
     format: str = Query("full", pattern="^(full|compact)$"),
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
 ):
-    """Fetches filtered list of church events for the resolved tenant."""
-    events = await get_all_normalized_events(tenant_cfg)
+    """Fetches filtered list of events of the selected collection (?source=, default collection otherwise)."""
+    events = await get_all_normalized_events(tenant_cfg, source_cfg)
 
     if start_date:
         start_iso = start_date.isoformat()
@@ -457,12 +774,12 @@ async def list_events(
             category=e.category,
             categories=e.categories,
             link_url=e.link_url,
-            source=event_source_for(tenant_cfg),
+            source=event_source_for(tenant_cfg, source_cfg),
         )
         for e in page_items
     ]
 
-    cached_ts = _l1_timestamps.get(tenant_cfg.id)
+    cached_ts = _l1_timestamps.get(storage_key(tenant_cfg, source_cfg))
     return PaginatedEventList(
         total=total,
         page=page,
@@ -475,30 +792,36 @@ async def list_events(
 
 @app.get("/api/v1/events/{id}", response_model=EventDetail, tags=["Events"])
 async def get_event_by_id(
-    id: str = Path(..., description="Katrina event ID"),
+    id: str = Path(..., description="Event ID within the selected collection"),
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
 ):
     """Returns single event details with slide snippets."""
-    events = await get_all_normalized_events(tenant_cfg)
-    for ev in events:
-        if ev.id == id:
-            return ev.model_copy(update={"source": event_source_for(tenant_cfg)})
+    events = await get_all_normalized_events(tenant_cfg, source_cfg)
+    ev = find_event(events, id)
+    if ev is not None:
+        return ev.model_copy(update={"source": event_source_for(tenant_cfg, source_cfg)})
     raise HTTPException(status_code=404, detail=f"Event '{id}' not found.")
 
 
 @app.post("/api/v1/sync", response_model=SyncResult, tags=["Sync"])
 async def trigger_sync(
     all_tenants: bool = Query(False, alias="all", description="Sync all enabled tenants"),
+    source: Optional[str] = Query(
+        None,
+        alias=SOURCE_QUERY_PARAM,
+        description="Sync only this collection. Omitted = every enabled collection of the tenant, each independently.",
+    ),
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
 ):
-    """Manually triggers an immediate synchronization from Katrina ERP to PostgreSQL."""
+    """Manually triggers an immediate synchronization from the upstream sources to PostgreSQL."""
     if all_tenants:
         tenants = [t for t in await db_manager.list_tenants() if t.enabled]
         total_count = 0
         for t in tenants:
-            synced = await sync_events_from_upstream(t)
-            total_count += len(synced)
-        status_info = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
+            result = await sync_collections(t)
+            total_count += sum(o["events_count"] for o in result["sources"] if o["ok"])
+        status_info = await db_manager.get_sync_status(tenant_id=storage_key(tenant_cfg, default_source(tenant_cfg) or legacy_source(tenant_cfg)))
         return SyncResult(
             status="ok",
             events_count=total_count,
@@ -507,34 +830,49 @@ async def trigger_sync(
             tenant_id="all",
         )
 
-    events = await sync_events_from_upstream(tenant_cfg)
-    status_info = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
+    source_cfg = resolve_source(tenant_cfg, source) if (source or "").strip() else None
+    try:
+        result = await sync_collections(tenant_cfg, source_cfg)
+    except Exception as exc:
+        if source_cfg is None:
+            raise
+        raise HTTPException(status_code=502, detail=f"Sync of source '{source_cfg.id}' failed: {redact_error(str(exc))}")
+    status_info = await db_manager.get_sync_status(
+        tenant_id=storage_key(tenant_cfg, source_cfg or default_source(tenant_cfg) or legacy_source(tenant_cfg))
+    )
     return SyncResult(
-        status="ok",
-        events_count=len(events),
+        status=result["status"],
+        events_count=result["events_count"],
         synced_at=datetime.now().isoformat(),
         backend=status_info.get("backend", "in-memory"),
         tenant_id=tenant_cfg.id,
+        sources=result["sources"],
     )
 
 
 @app.get("/api/v1/sync/status", tags=["Sync"])
-async def get_sync_status(tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant)):
-    """Returns database sync status and last execution timestamp for the resolved tenant."""
-    return await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
+async def get_sync_status(
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
+):
+    """Returns database sync status and last execution timestamp for the selected collection."""
+    return await db_manager.get_sync_status(tenant_id=storage_key(tenant_cfg, source_cfg))
 
 
 @app.get("/api/v1/categories", response_model=CategoryList, tags=["Taxonomies"])
-async def list_categories(tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant)):
-    """Returns available categories and main groups for the resolved tenant."""
-    events = await get_all_normalized_events(tenant_cfg)
+async def list_categories(
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
+):
+    """Returns available categories and main groups for the selected collection."""
+    events = await get_all_normalized_events(tenant_cfg, source_cfg)
     cats = set()
     for e in events:
         cats.add(e.category)
         for c in e.categories:
             cats.add(c)
 
-    adapter = get_event_adapter(tenant_cfg)
+    adapter = get_client_for(tenant_cfg, source_cfg)
     main_groups = await adapter.fetch_main_groups()
     return CategoryList(
         categories=sorted(list(cats)),
@@ -543,9 +881,12 @@ async def list_categories(tenant_cfg: TenantConfig = Depends(resolve_authorized_
 
 
 @app.get("/api/v1/venues", response_model=VenueList, tags=["Taxonomies"])
-async def list_venues(tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant)):
-    """Returns unique venues extracted from events and reservations for the resolved tenant."""
-    events = await get_all_normalized_events(tenant_cfg)
+async def list_venues(
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
+):
+    """Returns unique venues extracted from the events of the selected collection."""
+    events = await get_all_normalized_events(tenant_cfg, source_cfg)
     venues_dict = {}
     for e in events:
         if e.venue and e.venue not in venues_dict:
@@ -564,9 +905,10 @@ async def get_canva_upcoming_events_table(
     category: Optional[str] = None,
     limit: int = Query(20, ge=1, le=100),
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
 ):
-    """Returns a Canva DataTable for Canva Bulk Create / Autofill."""
-    events = await get_all_normalized_events(tenant_cfg)
+    """Returns a Canva DataTable of the selected collection for Canva Bulk Create / Autofill."""
+    events = await get_all_normalized_events(tenant_cfg, source_cfg)
     base_date = start_date or date.today()
     end_date = base_date + timedelta(days=days)
 
@@ -586,9 +928,10 @@ async def get_canva_upcoming_events_table(
 async def get_canva_single_event_table(
     id: str = Path(...),
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    source_cfg: SourceConfig = Depends(resolve_authorized_source),
 ):
     """Returns a 1-row Canva DataTable for a single event spotlight slide."""
-    event = await get_event_by_id(id=id, tenant_cfg=tenant_cfg)
+    event = await get_event_by_id(id=id, tenant_cfg=tenant_cfg, source_cfg=source_cfg)
     return build_single_event_table(event)
 
 
@@ -654,7 +997,12 @@ async def resolve_write_tenant(
 
 
 def _linked_events_adapter(tenant_cfg: TenantConfig) -> LinkedEventsAdapter:
-    adapter = get_event_adapter(tenant_cfg)
+    # Writes go to the tenant's (first enabled) linked-events source, which need not be its primary one.
+    source = next((s for s in effective_sources(tenant_cfg) if s.type == "linked-events"), None)
+    if source is None or source.id == primary_source(tenant_cfg).id:
+        adapter = get_event_adapter(tenant_cfg)
+    else:
+        adapter = get_event_adapter(tenant_cfg, source)
     if not isinstance(adapter, LinkedEventsAdapter):
         raise HTTPException(status_code=400, detail=f"Tenant '{tenant_cfg.id}' is not a linked-events tenant.")
     return adapter
@@ -773,7 +1121,7 @@ async def get_tunnus_discovery_manifest(tenant_cfg: TenantConfig = Depends(resol
             "database": "PostgreSQL 16",
             "sync_interval_seconds": 600,
             "default_tenant": tenant_cfg.id,
-            "tenants": [{"id": t.id, "name": t.name, "source_type": t.source_type, "is_default": t.is_default} for t in all_tenants],
+            "tenants": await _discovery_tenant_entries(all_tenants),
             "sources": discovery_sources(all_tenants),
             "mcp": {
                 "endpoint": "/mcp",
@@ -789,13 +1137,23 @@ async def get_tunnus_discovery_manifest(tenant_cfg: TenantConfig = Depends(resol
     )
 
 
+async def _events_or_cached(tenant: TenantConfig, source: SourceConfig) -> List[EventDetail]:
+    """Events for health reporting: a collection whose upstream is down reports its cached events
+    instead of failing the whole health check (its failure is reported in its own state)."""
+    try:
+        return await get_all_normalized_events(tenant, source)
+    except Exception as exc:
+        logger.warning("Health: collection '%s' of tenant=%s unavailable: %s", source.id, tenant.id, redact_error(str(exc)))
+        return await cached_events_only(tenant, source)
+
+
 @app.get("/health", response_model=HealthStatus, tags=["System"])
 async def get_health_status(tenant_cfg: TenantConfig = Depends(resolve_tenant)):
     """Health check endpoint for Traefik and monitoring."""
-    events = await get_all_normalized_events(tenant_cfg)
-    adapter = get_event_adapter(tenant_cfg)
-    k_health = adapter.get_health()
-    sync_status = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
+    default_src = default_source(tenant_cfg) or primary_source(tenant_cfg)
+    events = await _events_or_cached(tenant_cfg, default_src)
+    k_health = get_client_for(tenant_cfg).get_health()
+    sync_status = await db_manager.get_sync_status(tenant_id=storage_key(tenant_cfg, default_src))
     tenants = await db_manager.list_tenants()
 
     # Service-level status covers only this service's own storage. Upstream sync
@@ -805,15 +1163,25 @@ async def get_health_status(tenant_cfg: TenantConfig = Depends(resolve_tenant)):
     if sync_status.get("backend") == "postgresql" and not sync_status.get("connected", False):
         status_str = "degraded"
 
+    primary = primary_source(tenant_cfg)
+    primary_status = await source_status(tenant_cfg, primary)
+    upstream_state = _upstream_state(k_health, primary_status["failing"])
     configured = bool(k_health.get("configured", True))
-    if k_health.get("mock_mode"):
-        upstream_state = "mock"
-    elif not configured:
-        upstream_state = "not_configured"
-    elif not k_health.get("reachable", True) or sync_status.get("status") in ("degraded", "error"):
+
+    source_states: List[SourceHealthStatus] = []
+    for src in effective_sources(tenant_cfg):
+        src_health = get_client_for(tenant_cfg, src).get_health()
+        src_status = await source_status(tenant_cfg, src)
+        source_states.append(SourceHealthStatus(
+            id=src.id,
+            type=src.type,
+            state=_upstream_state(src_health, src_status["failing"]),
+            reachable=bool(src_health.get("reachable", True)),
+            last_error=src_health.get("last_error") or src_status["last_error"],
+            events_count=len(await _events_or_cached(tenant_cfg, src)),
+        ))
+    if upstream_state != "failing" and any(s_.state == "failing" for s_ in source_states):
         upstream_state = "failing"
-    else:
-        upstream_state = "ok"
 
     return HealthStatus(
         status=status_str,
@@ -834,6 +1202,7 @@ async def get_health_status(tenant_cfg: TenantConfig = Depends(resolve_tenant)):
         timestamp=datetime.now().isoformat(),
         tenant_id=tenant_cfg.id,
         tenants_count=len(tenants),
+        sources=source_states,
     )
 
 
@@ -902,6 +1271,13 @@ async def admin_auth_status(
         }
 
 
+async def _admin_view(t: TenantConfig) -> TenantAdminView:
+    """Admin view of a tenant: its default collection's sync status plus every explicit source's live state."""
+    sync_info = await db_manager.get_sync_status(tenant_id=storage_key(t, default_source(t) or legacy_source(t)))
+    client_health = get_client_for(t).get_health()
+    return _to_admin_view(t, sync_info, client_health, await _admin_source_views(t))
+
+
 @app.get("/api/v1/admin/tenants", response_model=List[TenantAdminView], tags=["Admin"], dependencies=[Depends(require_admin)])
 async def admin_list_tenants():
     """Lists all configured tenants with masked Katrina tokens and sync status."""
@@ -909,9 +1285,7 @@ async def admin_list_tenants():
     tenants = await db_manager.list_tenants()
     views: List[TenantAdminView] = []
     for t in tenants:
-        sync_info = await db_manager.get_sync_status(tenant_id=t.id)
-        client_health = get_event_adapter(t).get_health()
-        views.append(_to_admin_view(t, sync_info, client_health))
+        views.append(await _admin_view(t))
     return views
 
 
@@ -936,6 +1310,7 @@ async def admin_create_tenant(payload: TenantCreateRequest):
         source_type=payload.source_type,
         source_config=payload.source_config,
         maps=payload.maps or MapsConfig(),
+        sources=_prepare_sources(payload.sources, []),
         base_url=payload.base_url.strip().rstrip("/"),
         srktunnus=srktunnus,
         srknimi=srknimi,
@@ -956,9 +1331,7 @@ async def admin_create_tenant(payload: TenantCreateRequest):
     saved = await db_manager.upsert_tenant(tenant)
     invalidate_tenant_cache(saved.id)
     await discovery_client.refresh()
-    sync_info = await db_manager.get_sync_status(tenant_id=saved.id)
-    client_health = get_event_adapter(saved).get_health()
-    return _to_admin_view(saved, sync_info, client_health)
+    return await _admin_view(saved)
 
 
 @app.get("/api/v1/admin/tenants/{tenant_id}", response_model=TenantAdminView, tags=["Admin"], dependencies=[Depends(require_admin)])
@@ -968,9 +1341,7 @@ async def admin_get_tenant(tenant_id: str):
     t = await db_manager.get_tenant(tenant_id)
     if not t:
         raise HTTPException(status_code=404, detail=f"Tenant '{tenant_id}' not found.")
-    sync_info = await db_manager.get_sync_status(tenant_id=t.id)
-    client_health = get_event_adapter(t).get_health()
-    return _to_admin_view(t, sync_info, client_health)
+    return await _admin_view(t)
 
 
 @app.put("/api/v1/admin/tenants/{tenant_id}", response_model=TenantAdminView, tags=["Admin"], dependencies=[Depends(require_admin)])
@@ -989,10 +1360,14 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
     if payload.source_config is not None:
         merged_cfg = dict(payload.source_config)
         merged_cfg.pop("has_bearer_token", None)
+        merged_cfg.pop("has_api_key", None)
         existing_cfg = dict(existing.source_config or {})
-        if not merged_cfg.get("bearer_token") and existing_cfg.get("bearer_token"):
-            merged_cfg["bearer_token"] = existing_cfg["bearer_token"]
+        for secret_key in ("bearer_token", "api_key"):
+            if not merged_cfg.get(secret_key) and existing_cfg.get(secret_key):
+                merged_cfg[secret_key] = existing_cfg[secret_key]
         updates["source_config"] = merged_cfg
+    if payload.sources is not None:
+        updates["sources"] = _prepare_sources(payload.sources, configured_sources(existing))
     if payload.maps is not None:
         merged_maps = payload.maps.model_copy()
         if not merged_maps.bearer_token and existing.maps.bearer_token:
@@ -1035,9 +1410,7 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
     saved = await db_manager.upsert_tenant(updated_tenant)
     invalidate_tenant_cache(saved.id)
     await discovery_client.refresh()
-    sync_info = await db_manager.get_sync_status(tenant_id=saved.id)
-    client_health = get_event_adapter(saved).get_health()
-    return _to_admin_view(saved, sync_info, client_health)
+    return await _admin_view(saved)
 
 
 @app.delete("/api/v1/admin/tenants/{tenant_id}", tags=["Admin"], dependencies=[Depends(require_admin)])
@@ -1063,27 +1436,65 @@ async def admin_sync_tenant(tenant_id: str):
     t = await db_manager.get_tenant(tenant_id)
     if not t:
         raise HTTPException(status_code=404, detail=f"Tenant '{tenant_id}' not found.")
-    events = await sync_events_from_upstream(t)
-    status_info = await db_manager.get_sync_status(tenant_id=t.id)
+    result = await sync_collections(t)
+    status_info = await db_manager.get_sync_status(tenant_id=storage_key(t, default_source(t) or legacy_source(t)))
     return SyncResult(
-        status="ok",
-        events_count=len(events),
+        status=result["status"],
+        events_count=result["events_count"],
         synced_at=datetime.now().isoformat(),
         backend=status_info.get("backend", "in-memory"),
         tenant_id=t.id,
+        sources=result["sources"],
     )
 
 
 @app.post("/api/v1/admin/tenants/{tenant_id}/test", response_model=TenantTestResult, tags=["Admin"], dependencies=[Depends(require_admin)])
 async def admin_test_tenant(tenant_id: str):
-    """Tests connectivity to the tenant's Katrina www-module endpoints."""
+    """Tests connectivity to every enabled event source of the tenant (per source in `sources`)."""
     await db_manager.ensure_default_tenant()
     t = await db_manager.get_tenant(tenant_id)
     if not t:
         raise HTTPException(status_code=404, detail=f"Tenant '{tenant_id}' not found.")
-    adapter = create_adapter(t)
-    result = await adapter.test_connection()
-    return TenantTestResult(tenant_id=t.id, **result)
+    sources = effective_sources(t)
+    if not sources:
+        return TenantTestResult(tenant_id=t.id, ok=False, reachable=False, mock_mode=False, error="No enabled event sources.")
+
+    async def _test_one(src: SourceConfig) -> Dict[str, Any]:
+        try:
+            return await create_adapter(source_view(t, src)).test_connection()
+        except Exception as exc:
+            return {
+                "ok": False, "reachable": False, "mock_mode": False, "events_count": 0,
+                "main_groups_count": 0, "main_groups": [], "sample_events": [],
+                "response_time_ms": None, "error": redact_error(str(exc)),
+            }
+
+    results = await asyncio.gather(*(_test_one(src) for src in sources))
+    per_source = [
+        {
+            "id": src.id, "type": src.type, "ok": r["ok"], "reachable": r["reachable"],
+            "events_count": r["events_count"], "error": r["error"],
+        }
+        for src, r in zip(sources, results)
+    ]
+    if len(results) == 1:
+        return TenantTestResult(tenant_id=t.id, sources=per_source, **results[0])
+
+    # Several sources: the Katrina result (if any) supplies the main groups; counts and errors are combined.
+    groups_src = next((r for src, r in zip(sources, results) if src.type == "katrina"), results[0])
+    return TenantTestResult(
+        tenant_id=t.id,
+        sources=per_source,
+        ok=all(r["ok"] for r in results),
+        reachable=all(r["reachable"] for r in results),
+        mock_mode=any(r["mock_mode"] for r in results),
+        events_count=sum(r["events_count"] for r in results),
+        main_groups_count=groups_src["main_groups_count"],
+        main_groups=groups_src["main_groups"],
+        sample_events=[e for r in results for e in r["sample_events"]][:5],
+        response_time_ms=max((r["response_time_ms"] or 0.0) for r in results),
+        error="; ".join(f"{src.id}: {r['error']}" for src, r in zip(sources, results) if r["error"]) or None,
+    )
 
 
 # --- Platform (Superuser) & Per-Tenant (Public) MCP Endpoints ---
@@ -1137,8 +1548,8 @@ async def _dispatch_mcp(request: Request, scoped_tenant: Optional[TenantConfig])
         auth_ctx=auth_ctx,
         public_url=public_url,
         get_events_fn=get_all_normalized_events,
-        sync_fn=sync_events_from_upstream,
-        get_client_fn=get_event_adapter,
+        sync_fn=sync_collections,
+        get_client_fn=get_client_for,
         scoped_tenant=scoped_tenant,
     )
     if response_payload is None:
