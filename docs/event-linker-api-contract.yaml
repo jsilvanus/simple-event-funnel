@@ -239,7 +239,7 @@ paths:
       operationId: listMyTenants
       responses:
         '200':
-          description: Vuokralaiset (TenantPublicInfo + parish, supports_maps)
+          description: Vuokralaiset (TenantPublicInfo + parish, supports_maps = karttanäkymät käytössä)
           content:
             application/json:
               schema:
@@ -265,11 +265,11 @@ paths:
     get:
       tags:
         - Maps
-      summary: Vuokralaisen tallennetut karttanäkymät (vain Kirkon tapahtumat -lähde)
+      summary: Vuokralaisen tallennetut karttanäkymät (vuokralaisella karttanäkymät käytössä)
       description: |
-        Välittää Kirkon tapahtumat -palvelun `sieve-map`-listauksen vuokralaisen omalla tokenilla.
+        Välittää `sieve-map`-listauksen vuokralaisen omilla kartta-asetuksilla (`maps`, riippumaton tapahtumalähteestä).
         Jokaiselle näkymälle lisätään `svg_url_template`, joka osoittaa tähän palveluun.
-        Lähteille ilman karttatukea (esim. Katrina) palautetaan 404.
+        Vuokralaisilla, joilla karttanäkymät eivät ole käytössä, palautetaan 404.
       operationId: listMapViews
       parameters:
         - name: date

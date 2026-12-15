@@ -35,9 +35,12 @@ from .models import (
     TenantUpdateRequest,
     TenantAdminView,
     TenantTestResult,
+    MapsAdminView,
+    MapsConfig,
 )
 from .katrina_client import mask_token, parse_katrina_base_url
-from .adapters import EventSourceAdapter, HELSINKI_TZ, MapsNotSupported, MapUpstreamError, create_adapter
+from .adapters import EventSourceAdapter, HELSINKI_TZ, create_adapter
+from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
 from .auth import tenant_parish, verify_tenant_request_auth, authenticate_admin, get_admin_oidc_config
@@ -99,7 +102,7 @@ MAP_ENDPOINTS = ["/api/v1/maps", "/api/v1/maps/{slug}/{date}/{zoom}.svg", "/api/
 
 
 def map_capable_tenants(tenants: List[TenantConfig]) -> List[TenantConfig]:
-    return [t for t in tenants if get_event_adapter(t).supports_maps]
+    return [t for t in tenants if MapsClient(t).enabled]
 
 
 async def discovery_map_views(tenants: List[TenantConfig]) -> List[Dict[str, Any]]:
@@ -108,7 +111,7 @@ async def discovery_map_views(tenants: List[TenantConfig]) -> List[Dict[str, Any
     for t in map_capable_tenants(tenants):
         views: List[Dict[str, Any]] = []
         try:
-            data = await asyncio.wait_for(get_event_adapter(t).list_map_views(), timeout=5.0)
+            data = await asyncio.wait_for(MapsClient(t).list_map_views(), timeout=5.0)
             views = [
                 {k: v[k] for k in ("slug", "title", "bounds", "event_count") if k in v}
                 for v in data.get("views", []) if isinstance(v, dict) and v.get("slug")
@@ -278,6 +281,17 @@ async def get_all_normalized_events(tenant: TenantConfig) -> List[EventDetail]:
     return await sync_events_from_upstream(tenant)
 
 
+def _to_maps_admin_view(maps: MapsConfig) -> MapsAdminView:
+    """Map settings for admin responses: the bearer token is replaced by a presence flag and a masked value."""
+    return MapsAdminView(
+        enabled=maps.enabled,
+        base_url=maps.base_url,
+        has_bearer_token=bool(maps.bearer_token),
+        bearer_token_masked=mask_token(maps.bearer_token),
+        tenant=maps.tenant,
+    )
+
+
 def _sanitize_source_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Returns a copy of source_config with secret tokens masked for admin API responses."""
     out = dict(cfg or {})
@@ -299,6 +313,7 @@ def _to_admin_view(t: TenantConfig, sync_info: Dict[str, Any], client_health: Di
         name=t.name,
         source_type=t.source_type,
         source_config=_sanitize_source_config(t.source_config),
+        maps=_to_maps_admin_view(t.maps),
         base_url=t.base_url,
         srktunnus=t.srktunnus,
         srknimi=t.srknimi,
@@ -361,7 +376,7 @@ async def _accessible_tenants(token: Optional[str]) -> List[MyTenantInfo]:
         result.append(MyTenantInfo(
             id=t.id, name=t.name, source_type=t.source_type, is_default=t.is_default,
             auth_mode=t.auth_mode, mcp_enabled=t.mcp_enabled, public_url=t.public_url,
-            parish=tenant_parish(t), supports_maps=get_event_adapter(t).supports_maps,
+            parish=tenant_parish(t), supports_maps=MapsClient(t).enabled,
         ))
     return result
 
@@ -622,7 +637,7 @@ def _map_http_error(exc: Exception) -> HTTPException:
 
 async def fetch_map_views(tenant: TenantConfig, day: Optional[str] = None) -> Dict[str, Any]:
     try:
-        return await get_event_adapter(tenant).list_map_views(day)
+        return await MapsClient(tenant).list_map_views(day)
     except (MapsNotSupported, MapUpstreamError) as exc:
         raise _map_http_error(exc)
 
@@ -660,7 +675,7 @@ async def get_map_svg(
         headers = {**headers, "X-Sieve-Cache": "hit"}
     else:
         try:
-            svg, headers = await get_event_adapter(tenant_cfg).fetch_map_svg(slug, day.isoformat(), zoom, w, h)
+            svg, headers = await MapsClient(tenant_cfg).fetch_map_svg(slug, day.isoformat(), zoom, w, h)
         except (MapsNotSupported, MapUpstreamError) as exc:
             raise _map_http_error(exc)
         _map_cache_put(key, svg, headers, now, is_final=day < datetime.now(HELSINKI_TZ).date())
@@ -870,6 +885,7 @@ async def admin_create_tenant(payload: TenantCreateRequest):
         name=payload.name.strip(),
         source_type=payload.source_type,
         source_config=payload.source_config,
+        maps=payload.maps or MapsConfig(),
         base_url=payload.base_url.strip().rstrip("/"),
         srktunnus=srktunnus,
         srknimi=srknimi,
@@ -927,6 +943,11 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
         if not merged_cfg.get("bearer_token") and existing_cfg.get("bearer_token"):
             merged_cfg["bearer_token"] = existing_cfg["bearer_token"]
         updates["source_config"] = merged_cfg
+    if payload.maps is not None:
+        merged_maps = payload.maps.model_copy()
+        if not merged_maps.bearer_token and existing.maps.bearer_token:
+            merged_maps.bearer_token = existing.maps.bearer_token
+        updates["maps"] = merged_maps
     if payload.base_url is not None:
         updates["base_url"] = payload.base_url.strip().rstrip("/")
     if payload.srktunnus is not None:

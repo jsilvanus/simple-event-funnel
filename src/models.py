@@ -206,11 +206,28 @@ class SyncResult(BaseModel):
 
 # --- Multi-Tenant & Admin Models ---
 
+class MapsConfig(BaseModel):
+    """Per-tenant sieve-map API settings, independent of the event source (source_type)."""
+    enabled: bool = Field(False, description="Serve map views for this tenant")
+    base_url: str = Field("", description="sieve-map API base, e.g. https://kirkontapahtumat.fi/api/v2/sieve-map")
+    bearer_token: str = Field("", description="Bearer token for the sieve-map API (secret)")
+    tenant: str = Field("", description="Upstream tenant id/domain/name; empty = the token's organisation")
+
+
+class MapsAdminView(BaseModel):
+    enabled: bool = False
+    base_url: str = ""
+    has_bearer_token: bool = False
+    bearer_token_masked: str = ""
+    tenant: str = ""
+
+
 class TenantConfig(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
     name: str
     source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
+    maps: MapsConfig = Field(default_factory=MapsConfig)
     base_url: str
     srktunnus: Optional[str] = None
     srknimi: Optional[str] = None
@@ -251,6 +268,7 @@ class TenantCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
+    maps: Optional[MapsConfig] = Field(None, description="Per-tenant map settings; independent of source_type")
     base_url: str = Field(..., min_length=1, description="Event source base URL")
     srktunnus: Optional[str] = Field(None, max_length=64, description="Katrina organization unit ID (e.g. 'srk')")
     srknimi: Optional[str] = Field(None, max_length=64, description="Katrina parish URL name (e.g. 'riihimaki')")
@@ -273,6 +291,7 @@ class TenantUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=200)
     source_type: Optional[Literal["katrina", "kirkon-tapahtumat"]] = None
     source_config: Optional[Dict[str, Any]] = None
+    maps: Optional[MapsConfig] = Field(None, description="Map settings; an empty bearer_token keeps the existing one")
     base_url: Optional[str] = Field(None, min_length=1)
     srktunnus: Optional[str] = Field(None, max_length=64)
     srknimi: Optional[str] = Field(None, max_length=64)
@@ -296,6 +315,7 @@ class TenantAdminView(BaseModel):
     name: str
     source_type: Literal["katrina", "kirkon-tapahtumat"] = "katrina"
     source_config: Dict[str, Any] = Field(default_factory=dict)
+    maps: MapsAdminView = Field(default_factory=MapsAdminView)
     base_url: str
     srktunnus: Optional[str] = None
     srknimi: Optional[str] = None

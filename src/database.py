@@ -6,6 +6,7 @@ from typing import List, Optional, Dict, Any, Tuple
 from zoneinfo import ZoneInfo
 
 from .models import (
+    MapsConfig,
     EventDetail,
     KatrinaRawEvent,
     SlideSnippets,
@@ -109,6 +110,7 @@ class DatabaseManager:
             name TEXT NOT NULL,
             source_type VARCHAR(64) NOT NULL DEFAULT 'katrina',
             source_config JSONB NOT NULL DEFAULT '{}',
+            maps_config JSONB NOT NULL DEFAULT '{}',
             base_url TEXT NOT NULL,
             srktunnus VARCHAR(64),
             srknimi VARCHAR(64),
@@ -171,6 +173,8 @@ class DatabaseManager:
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS source_config JSONB NOT NULL DEFAULT '{}';
         ALTER TABLE katrina_tenants
+            ADD COLUMN IF NOT EXISTS maps_config JSONB NOT NULL DEFAULT '{}';
+        ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS auth_mode VARCHAR(16) NOT NULL DEFAULT 'none';
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS api_bearer_key TEXT NOT NULL DEFAULT '';
@@ -212,11 +216,15 @@ class DatabaseManager:
         raw_cfg = row["source_config"]
         if isinstance(raw_cfg, str):
             raw_cfg = json.loads(raw_cfg)
+        raw_maps = row["maps_config"]
+        if isinstance(raw_maps, str):
+            raw_maps = json.loads(raw_maps)
         return TenantConfig(
             id=row["id"],
             name=row["name"],
             source_type=row["source_type"] or "katrina",
             source_config=raw_cfg if isinstance(raw_cfg, dict) else {},
+            maps=MapsConfig(**raw_maps) if isinstance(raw_maps, dict) else MapsConfig(),
             base_url=row["base_url"],
             srktunnus=row["srktunnus"],
             srknimi=row["srknimi"],
@@ -275,7 +283,7 @@ class DatabaseManager:
                 async with self.pool.acquire() as conn:
                     rows = await conn.fetch(
                         """
-                        SELECT id, name, source_type, source_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
+                        SELECT id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                events_endpoint, groups_endpoint, mock_mode,
                                auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
                                mcp_enabled, enabled, is_default, public_url, created_at, updated_at
@@ -298,7 +306,7 @@ class DatabaseManager:
                 async with self.pool.acquire() as conn:
                     row = await conn.fetchrow(
                         """
-                        SELECT id, name, source_type, source_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
+                        SELECT id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                events_endpoint, groups_endpoint, mock_mode,
                                auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
                                mcp_enabled, enabled, is_default, public_url, created_at, updated_at
@@ -365,20 +373,21 @@ class DatabaseManager:
                         row = await conn.fetchrow(
                             """
                             INSERT INTO katrina_tenants (
-                                id, name, source_type, source_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
+                                id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                 events_endpoint, groups_endpoint, mock_mode,
                                 auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
                                 mcp_enabled, enabled, is_default, public_url, created_at, updated_at
                             ) VALUES (
-                                $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9,
-                                $10, $11, $12,
-                                $13, $14, $15, $16,
-                                $17, $18, $19, $20, $21, $22
+                                $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10,
+                                $11, $12, $13,
+                                $14, $15, $16, $17,
+                                $18, $19, $20, $21, $22, $23
                             )
                             ON CONFLICT (id) DO UPDATE SET
                                 name = EXCLUDED.name,
                                 source_type = EXCLUDED.source_type,
                                 source_config = EXCLUDED.source_config,
+                                maps_config = EXCLUDED.maps_config,
                                 base_url = EXCLUDED.base_url,
                                 srktunnus = EXCLUDED.srktunnus,
                                 srknimi = EXCLUDED.srknimi,
@@ -396,7 +405,7 @@ class DatabaseManager:
                                 is_default = EXCLUDED.is_default,
                                 public_url = EXCLUDED.public_url,
                                 updated_at = EXCLUDED.updated_at
-                            RETURNING id, name, source_type, source_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
+                            RETURNING id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                       events_endpoint, groups_endpoint, mock_mode,
                                       auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
                                       mcp_enabled, enabled, is_default, public_url, created_at, updated_at;
@@ -405,6 +414,7 @@ class DatabaseManager:
                             normalized_tenant.name,
                             normalized_tenant.source_type,
                             json.dumps(normalized_tenant.source_config or {}),
+                            json.dumps(normalized_tenant.maps.model_dump()),
                             normalized_tenant.base_url,
                             normalized_tenant.srktunnus,
                             normalized_tenant.srknimi,
