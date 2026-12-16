@@ -40,6 +40,7 @@ ROOT_PAGE_TEMPLATE = """<!DOCTYPE html>
   <p id="root-error" class="error" role="alert"></p>
 
   <ul>
+    <li><a id="link-parish" href="#">Seurakuntanäkymä (/parish)</a></li>
     <li><a id="link-admin" href="#">Hallintanäkymä (/admin)</a></li>
     <li><a id="link-docs" href="#">API-dokumentaatio (/docs)</a></li>
     <li><a id="link-health" href="#">Terveystarkistus (/health)</a></li>
@@ -58,6 +59,7 @@ ROOT_PAGE_TEMPLATE = """<!DOCTYPE html>
     const rootUri = `${window.location.origin}${basePath}/`;
     const path = (p) => `${basePath}${p}`;
 
+    document.getElementById("link-parish").href = path("/parish");
     document.getElementById("link-admin").href = path("/admin");
     document.getElementById("link-docs").href = path("/docs");
     document.getElementById("link-health").href = path("/health");

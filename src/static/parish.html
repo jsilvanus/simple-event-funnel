@@ -404,7 +404,7 @@
     let tenantId = (parishIdx >= 0 && pathParts[parishIdx + 1]) ? pathParts[parishIdx + 1] : null;
 
     let state = {
-      token: sessionStorage.getItem('sieve_parish_token') || '',
+      token: sessionStorage.getItem('sieve_parish_token') || sessionStorage.getItem('sieve_admin_oidc_token') || '',
       bearerKey: sessionStorage.getItem('sieve_parish_bearer') || '',
       context: null,
       events: [],
@@ -929,6 +929,7 @@
     document.getElementById('publishLiveBtn').onclick = () => triggerPublish('published');
     document.getElementById('signOutBtn').onclick = () => {
       sessionStorage.removeItem('sieve_parish_token');
+      sessionStorage.removeItem('sieve_admin_oidc_token');
       sessionStorage.removeItem('sieve_parish_bearer');
       state.token = '';
       state.bearerKey = '';
