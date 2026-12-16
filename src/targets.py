@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -125,7 +126,9 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
 
     @property
     def base_url(self) -> str:
-        return str(self.config.get("base_url") or "https://hame.menoinfo.fi").strip().rstrip("/")
+        url = str(self.config.get("base_url") or "https://hame.menoinfo.fi").strip().rstrip("/")
+        url = re.sub(r"/[a-z]{2}-[A-Z]{2}$", "", url)
+        return url
 
     @property
     def api_base(self) -> str:
@@ -164,6 +167,8 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
 
         event_obj: Dict[str, Any] = {
             "datesType": "individual-dates",
+            "locationsType": "physical" if locations else "online",
+            "marketingAreaType": "none-area",
             "dates": [{"start": start_utc, **({"end": end_utc} if end_utc else {}), "isSoldOut": False}],
             "start": start_utc,
         }
@@ -172,6 +177,8 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
 
         body: Dict[str, Any] = {
             "pageType": "event",
+            "privacy": "public",
+            "hasPrice": False,
             "inLanguage": self.lang,
             "languages": [self.lang],
             "currentInputLang": self.lang,
@@ -190,6 +197,9 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
             "locations": locations,
             "event": event_obj,
         }
+        owner_id = self.config.get("organizer_id") or self.config.get("owner_id")
+        if owner_id:
+            body["owner_id"] = str(owner_id)
         email = self.credentials.get("email") or self.config.get("email")
         if email:
             body["email"] = str(email)
@@ -207,8 +217,10 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
             raise ValueError("Townbase/Menoinfo target credentials (email, password) are not configured.")
 
         params = {"lang": self.lang, "country": self.country}
-        ch_res = await client.get(f"{self.api_base}/user/challenge", params=params)
-        ch_res.raise_for_status()
+        headers = {"Origin": self.frontend_base, "Referer": f"{self.frontend_base}/"}
+        ch_res = await client.get(f"{self.api_base}/user/challenge", params=params, headers=headers)
+        if ch_res.status_code >= 400:
+            raise RuntimeError(f"Townbase challenge failed (HTTP {ch_res.status_code}): {ch_res.text[:400]}")
         challenge = str((ch_res.json() or {}).get("challenge") or "")
         if not challenge:
             raise RuntimeError("Townbase challenge endpoint did not return a challenge.")
@@ -220,9 +232,11 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
         login_res = await client.post(
             f"{self.api_base}/user/login",
             params=params,
+            headers=headers,
             json={"email": email, "challenge": challenge, "response": resp_hash},
         )
-        login_res.raise_for_status()
+        if login_res.status_code >= 400:
+            raise RuntimeError(f"Townbase login failed (HTTP {login_res.status_code}): {login_res.text[:400]}")
 
     async def test_connection(self) -> Dict[str, Any]:
         started = time.perf_counter()
@@ -278,13 +292,15 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
             }
 
         params = {"lang": self.lang, "country": self.country}
+        headers = {"Origin": self.frontend_base, "Referer": f"{self.frontend_base}/"}
         async with httpx.AsyncClient(timeout=20.0) as client:
             await self._login(client)
             if existing_external_id:
-                res = await client.put(f"{self.api_base}/page/{existing_external_id}", params=params, json=payload)
+                res = await client.put(f"{self.api_base}/page/{existing_external_id}", params=params, headers=headers, json=payload)
             else:
-                res = await client.post(f"{self.api_base}/page", params=params, json=payload)
-            res.raise_for_status()
+                res = await client.post(f"{self.api_base}/page", params=params, headers=headers, json=payload)
+            if res.status_code >= 400:
+                raise RuntimeError(f"Townbase publish failed (HTTP {res.status_code}): {res.text[:500]}")
             data = res.json() if res.content else {}
 
         page_obj = data.get("page", {}) if isinstance(data, dict) else {}
