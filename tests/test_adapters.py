@@ -5,8 +5,8 @@ from httpx import AsyncClient, ASGITransport
 
 from src.main import app
 from src.database import db_manager
-from src.adapters import KirkonTapahtumatAdapter
-from src.models import TenantConfig
+from src.adapters import KirkonTapahtumatAdapter, MenoinfoAdapter
+from src.models import EventCreateRequest, TenantConfig
 
 
 @pytest.fixture(autouse=True)
@@ -217,3 +217,237 @@ def test_kirkon_token_is_per_tenant_only(monkeypatch):
     assert "Authorization" not in Kt(TenantConfig(**base))._request_headers()
     tenant = TenantConfig(**base, source_config={"bearer_token": "tenant-token"})
     assert Kt(tenant)._request_headers()["Authorization"] == "Bearer tenant-token"
+
+
+def test_menoinfo_normalize_item():
+    tenant = TenantConfig(
+        id="menoinfo-unit",
+        name="Riihimäen seurakunta",
+        source_type="menoinfo",
+        base_url="https://hame.menoinfo.fi",
+        source_config={"organizer_id": "6911f5e3aa1ea700070be25b"},
+    )
+    adapter = MenoinfoAdapter(tenant)
+    detail = adapter._normalize_item(
+        {
+            "_id": "6af584e2cd4b5000074c722a",
+            "pageType": "event",
+            "name": "Nuorten Kauneimmat Joululaulut",
+            "owner_id": "6911f5e3aa1ea700070be25b",
+            "ownerName": "Riihimäen seurakunta",
+            "email": "riihimaki.seurakunta@evl.fi",
+            "descriptionShort": "Tervetuloa laulamaan!",
+            "descriptionLong": "<p>Tervetuloa <strong>laulamaan</strong> joululauluja.</p>",
+            "globalContentCategories": ["music", "conserts and gigs"],
+            "locations": [
+                {
+                    "location_id": "location-1",
+                    "address": "Keskuskirkko, Hämeenkatu 5, 11100 Riihimäki",
+                }
+            ],
+            "event": {
+                "dates": [
+                    {
+                        "start": "2026-12-17T16:00:00.000Z",
+                        "end": "2026-12-17T17:00:00.000Z",
+                    }
+                ]
+            },
+        }
+    )
+    assert detail.id == "6af584e2cd4b5000074c722a"
+    assert detail.series_id == "6911f5e3aa1ea700070be25b"
+    assert detail.title == "Nuorten Kauneimmat Joululaulut"
+    assert detail.start_time == "2026-12-17T18:00:00+02:00"
+    assert detail.end_time == "2026-12-17T19:00:00+02:00"
+    assert detail.venue == "Keskuskirkko"
+    assert detail.venue_address == "Keskuskirkko, Hämeenkatu 5, 11100 Riihimäki"
+    assert detail.description_clean == "Tervetuloa laulamaan joululauluja."
+    assert detail.link_url == "https://hame.menoinfo.fi/fi-FI/event/6af584e2cd4b5000074c722a"
+
+
+def test_menoinfo_credential_saving_masking_and_mock_write():
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            res = await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "menoinfo-srk",
+                    "name": "Riihimäen seurakunta (Menoinfo)",
+                    "source_type": "menoinfo",
+                    "base_url": "https://hame.menoinfo.fi",
+                    "source_config": {
+                        "organizer_id": "6911f5e3aa1ea700070be25b",
+                        "email": "viestinta@evl.fi",
+                        "password": "super-secret-password-9999",
+                        "save_as_draft": True,
+                    },
+                    "mock_mode": "always",
+                },
+            )
+            assert res.status_code == 201
+            cfg = res.json()["source_config"]
+            assert cfg["has_password"] is True
+            assert "super-secret-password-9999" not in cfg["password"]
+            assert cfg["password"].endswith("9999")
+
+            # Partial update omitting password preserves existing password
+            upd = await client.put(
+                "/api/v1/admin/tenants/menoinfo-srk",
+                json={"source_config": {"organizer_id": "6911f5e3aa1ea700070be25b", "email": "viestinta@evl.fi"}},
+            )
+            assert upd.status_code == 200
+            assert upd.json()["source_config"]["has_password"] is True
+            stored = await db_manager.get_tenant("menoinfo-srk")
+            assert stored.source_config["password"] == "super-secret-password-9999"
+
+            # Sync and read events
+            sync_res = await client.post("/api/v1/admin/tenants/menoinfo-srk/sync")
+            assert sync_res.status_code == 200
+            assert sync_res.json()["events_count"] > 0
+
+            # Write event via POST /api/v1/events
+            create_ev = await client.post(
+                "/api/v1/events?tenant=menoinfo-srk",
+                json={
+                    "title": "Uusi tapahtuma Menoinfoon",
+                    "start_time": "2026-12-24T16:00:00+02:00",
+                    "end_time": "2026-12-24T17:00:00+02:00",
+                    "description_html": "<p>Tervetuloa jouluaaton hartauteen.</p>",
+                    "venue": "Keskuskirkko",
+                    "venue_address": "Hämeenkatu 5, 11100 Riihimäki",
+                },
+            )
+            assert create_ev.status_code == 201
+            created = create_ev.json()
+            assert created["ok"] is True
+            assert created["mock_mode"] is True
+            assert created["save_as_draft"] is True
+            assert created["external_id"].startswith("menoinfo-mock-")
+
+            # Read-only tenant rejects POST /api/v1/events
+            await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "kt-ro",
+                    "name": "Read-only KT",
+                    "source_type": "kirkon-tapahtumat",
+                    "base_url": "https://api.kirkontapahtumat.example.fi",
+                    "mock_mode": "always",
+                },
+            )
+            ro_res = await client.post(
+                "/api/v1/events?tenant=kt-ro",
+                json={"title": "Test", "start_time": "2026-12-24T16:00:00+02:00"},
+            )
+            assert ro_res.status_code == 400
+
+    asyncio.run(_run())
+
+
+def test_menoinfo_live_http_read_and_write_mocked_transport(monkeypatch):
+    import hashlib
+    import httpx
+    from src.adapters import _char_str_to_utf16_hex
+
+    calls = []
+
+    class MockResponse:
+        def __init__(self, data, status_code=200):
+            self._data = data
+            self.status_code = status_code
+            self.content = json.dumps(data).encode("utf-8")
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=None, response=None)
+
+        def json(self):
+            return self._data
+
+    class MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            calls.append(("GET", url, params))
+            if url.endswith("/search/internal-content-fetch"):
+                return MockResponse({"pages": [{"_id": "org-123", "pageType": "organizer"}]})
+            if url.endswith("/page/org-123/children-pages"):
+                return MockResponse({
+                    "pages": [
+                        {
+                            "_id": "ev-1",
+                            "pageType": "event",
+                            "name": "Urkukonsertti",
+                            "defaultStartDate": "2026-12-21T16:00:00.000Z",
+                            "defaultEndDate": "2026-12-21T17:00:00.000Z",
+                            "descriptionLong": "<p>Konsertti</p>",
+                        }
+                    ]
+                })
+            if url.endswith("/user/challenge"):
+                return MockResponse({"challenge": "abc123"})
+            raise AssertionError(f"Unexpected GET {url}")
+
+        async def post(self, url, params=None, json=None, headers=None):
+            calls.append(("POST", url, params, json))
+            if url.endswith("/user/login"):
+                expected_pw = hashlib.sha256(_char_str_to_utf16_hex("pw123").encode("utf-8")).hexdigest().upper()
+                expected_resp = hashlib.sha256(f"{expected_pw}ABC123".encode("utf-8")).hexdigest().upper()
+                assert json["email"] == "user@evl.fi"
+                assert json["challenge"] == "abc123"
+                assert json["response"] == expected_resp
+                return MockResponse({"session": {"ok": True}})
+            if url.endswith("/page"):
+                assert json["pageType"] == "event"
+                assert json["saveAsDraft"] is False
+                assert json["alt"]["fi"]["name"] == "Joulukonsertti"
+                assert json["event"]["start"] == "2026-12-22T16:00:00.000Z"
+                return MockResponse({"page": {"_id": "created-999", "pageType": "event"}})
+            raise AssertionError(f"Unexpected POST {url}")
+
+    monkeypatch.setattr("src.adapters.httpx.AsyncClient", MockAsyncClient)
+
+    tenant = TenantConfig(
+        id="menoinfo-live-test",
+        name="Riihimäen seurakunta",
+        source_type="menoinfo",
+        base_url="https://hame.menoinfo.fi",
+        mock_mode="never",
+        source_config={
+            "organizer_name": "Riihimäen seurakunta",
+            "email": "user@evl.fi",
+            "password": "pw123",
+        },
+    )
+    adapter = MenoinfoAdapter(tenant)
+
+    async def _run():
+        events, _ = await adapter.fetch_events()
+        assert len(events) == 1
+        assert events[0].id == "ev-1"
+        assert events[0].title == "Urkukonsertti"
+
+        res = await adapter.create_event(
+            EventCreateRequest(
+                title="Joulukonsertti",
+                start_time="2026-12-22T18:00:00+02:00",
+                end_time="2026-12-22T19:00:00+02:00",
+                description_html="<p>Tervetuloa</p>",
+                venue_address="Hämeenkatu 5, Riihimäki",
+                save_as_draft=False,
+            )
+        )
+        assert res.ok is True
+        assert res.external_id == "created-999"
+        assert res.external_url == "https://hame.menoinfo.fi/fi-FI/event/created-999"
+        assert res.save_as_draft is False
+
+    asyncio.run(_run())

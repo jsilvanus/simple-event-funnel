@@ -16,6 +16,8 @@ from .models import (
     PaginatedEventList,
     EventDetail,
     EventSummary,
+    EventCreateRequest,
+    EventCreateResult,
     CategoryList,
     VenueList,
     VenueItem,
@@ -67,6 +69,7 @@ from .database import db_manager
 from .auth import tenant_parish, verify_tenant_request_auth, verify_tenant_write_auth, authenticate_admin, get_admin_oidc_config
 from .root_page import render_root_page
 from .discovery import discovery_client
+from .parish_api import router as parish_router
 from .mcp import (
     is_platform_mcp_enabled,
     get_mcp_public_url,
@@ -85,6 +88,7 @@ _l1_timestamps: Dict[str, datetime] = {}
 L1_CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "120"))
 
 ADMIN_HTML_PATH = FilePath(__file__).resolve().parent / "static" / "admin.html"
+PARISH_HTML_PATH = FilePath(__file__).resolve().parent / "static" / "parish.html"
 
 
 def get_source_adapter(tenant: TenantConfig, source: SourceConfig) -> EventSourceAdapter:
@@ -290,6 +294,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(parish_router)
 
 
 bearer_scheme = HTTPBearer(
@@ -439,14 +444,13 @@ def _to_maps_admin_view(maps: MapsConfig) -> MapsAdminView:
 
 
 def _sanitize_source_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Returns a copy of source_config with secret tokens masked for admin API responses."""
+    """Returns a copy of source_config with secret tokens/passwords masked for admin API responses."""
     out = dict(cfg or {})
-    if isinstance(out.get("bearer_token"), str) and out["bearer_token"]:
-        out["has_bearer_token"] = True
-        out["bearer_token"] = mask_token(out["bearer_token"])
-    if isinstance(out.get("api_key"), str) and out["api_key"]:  # Linked Events write key
-        out["has_api_key"] = True
-        out["api_key"] = mask_token(out["api_key"])
+    for secret_key, flag_key in (("bearer_token", "has_bearer_token"), ("password", "has_password"), ("api_key", "has_api_key")):
+        val = out.get(secret_key)
+        if isinstance(val, str) and val:
+            out[flag_key] = True
+            out[secret_key] = mask_token(val)
     if isinstance(out.get("headers"), dict):
         sanitized_headers = dict(out["headers"])
         for hk, hv in list(sanitized_headers.items()):
@@ -588,6 +592,7 @@ def _to_admin_view(
         api_bearer_key_masked=mask_token(t.api_bearer_key),
         tunnus_issuer=t.tunnus_issuer,
         tunnus_audience=t.tunnus_audience,
+        staff_groups=t.staff_groups,
         mcp_enabled=t.mcp_enabled,
         enabled=t.enabled,
         is_default=t.is_default,
@@ -802,6 +807,27 @@ async def get_event_by_id(
     if ev is not None:
         return ev.model_copy(update={"source": event_source_for(tenant_cfg, source_cfg)})
     raise HTTPException(status_code=404, detail=f"Event '{id}' not found.")
+
+
+@app.post("/api/v1/events", response_model=EventCreateResult, status_code=201, tags=["Events"])
+async def create_event(
+    payload: EventCreateRequest,
+    tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+):
+    """Creates or publishes a new event on a write-capable tenant adapter (e.g. Menoinfo/Townbase)."""
+    adapter = get_event_adapter(tenant_cfg)
+    if not getattr(adapter, "supports_write", False):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Tenant '{tenant_cfg.id}' ({tenant_cfg.source_type}) does not support creating events.",
+        )
+    try:
+        return await adapter.create_event(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.error("Failed to create event for tenant=%s: %s", tenant_cfg.id, exc)
+        raise HTTPException(status_code=502, detail=f"Upstream event creation failed: {exc}")
 
 
 @app.post("/api/v1/sync", response_model=SyncResult, tags=["Sync"])
@@ -1223,6 +1249,17 @@ async def serve_admin_ui():
     return HTMLResponse(content=ADMIN_HTML_PATH.read_text(encoding="utf-8"))
 
 
+@app.get("/parish", response_class=HTMLResponse, tags=["Parish UI"], include_in_schema=False)
+@app.get("/parish/", response_class=HTMLResponse, tags=["Parish UI"], include_in_schema=False)
+@app.get("/parish/{tenant_id}", response_class=HTMLResponse, tags=["Parish UI"], include_in_schema=False)
+@app.get("/parish/{tenant_id}/", response_class=HTMLResponse, tags=["Parish UI"], include_in_schema=False)
+async def serve_parish_ui(tenant_id: Optional[str] = None):
+    """Serves the parish-scoped event browsing and multi-target publishing UI."""
+    if not PARISH_HTML_PATH.exists():
+        raise HTTPException(status_code=500, detail="Parish UI template missing.")
+    return HTMLResponse(content=PARISH_HTML_PATH.read_text(encoding="utf-8"))
+
+
 @app.get("/api/v1/admin/auth/status", tags=["Admin"])
 async def admin_auth_status(
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
@@ -1323,6 +1360,7 @@ async def admin_create_tenant(payload: TenantCreateRequest):
         api_bearer_key=payload.api_bearer_key,
         tunnus_issuer=payload.tunnus_issuer.strip().rstrip("/") if payload.tunnus_issuer else None,
         tunnus_audience=payload.tunnus_audience.strip() if payload.tunnus_audience else None,
+        staff_groups=[g.strip() for g in payload.staff_groups if g.strip()],
         mcp_enabled=payload.mcp_enabled,
         enabled=payload.enabled,
         is_default=payload.is_default,
@@ -1359,12 +1397,13 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
         updates["source_type"] = payload.source_type
     if payload.source_config is not None:
         merged_cfg = dict(payload.source_config)
-        merged_cfg.pop("has_bearer_token", None)
-        merged_cfg.pop("has_api_key", None)
         existing_cfg = dict(existing.source_config or {})
-        for secret_key in ("bearer_token", "api_key"):
-            if not merged_cfg.get(secret_key) and existing_cfg.get(secret_key):
-                merged_cfg[secret_key] = existing_cfg[secret_key]
+        for secret_key, flag_key in (("bearer_token", "has_bearer_token"), ("password", "has_password"), ("api_key", "has_api_key")):
+            merged_cfg.pop(flag_key, None)
+            new_val = merged_cfg.get(secret_key)
+            old_val = existing_cfg.get(secret_key)
+            if (not new_val or (isinstance(new_val, str) and new_val == mask_token(str(old_val or "")))) and old_val:
+                merged_cfg[secret_key] = old_val
         updates["source_config"] = merged_cfg
     if payload.sources is not None:
         updates["sources"] = _prepare_sources(payload.sources, configured_sources(existing))
@@ -1397,6 +1436,8 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
         updates["tunnus_issuer"] = payload.tunnus_issuer.strip().rstrip("/") or None
     if payload.tunnus_audience is not None:
         updates["tunnus_audience"] = payload.tunnus_audience.strip() or None
+    if payload.staff_groups is not None:
+        updates["staff_groups"] = [g.strip() for g in payload.staff_groups if g.strip()]
     if payload.mcp_enabled is not None:
         updates["mcp_enabled"] = payload.mcp_enabled
     if payload.enabled is not None:

@@ -1,7 +1,8 @@
+import hashlib
 import logging
 import time
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -10,7 +11,7 @@ import httpx
 from .linked_events import LinkedEventsClient, LinkedEventsError, LinkedEventWrite, build_write_body, raw_to_event_detail
 from .katrina_client import KatrinaClient, redact_error, KATRINA_BASE_URL, KATRINA_API_TOKEN, MOCK_MODE, mock_events_enabled, use_mock_events
 from .maps import MapsNotSupported, MapUpstreamError  # noqa: F401  (re-exported for existing imports)
-from .models import EventDetail, RoomReservation, SlideSnippets, TenantConfig
+from .models import EventCreateRequest, EventCreateResult, EventDetail, RoomReservation, SlideSnippets, TenantConfig
 from .normalizer import clean_html_text, format_date_display, format_time_display, normalize_event
 
 logger = logging.getLogger("simple-event-funnel.adapters")
@@ -18,9 +19,10 @@ HELSINKI_TZ = ZoneInfo("Europe/Helsinki")
 
 
 class EventSourceAdapter(ABC):
-    """Abstract interface for upstream event sources (Katrina, Kirkon tapahtumat, etc.)."""
+    """Abstract interface for upstream event sources (Katrina, Kirkon tapahtumat, Menoinfo/Townbase, etc.)."""
 
     source_type: str = "base"
+    supports_write: bool = False
 
     @property
     def is_configured(self) -> bool:
@@ -31,6 +33,10 @@ class EventSourceAdapter(ABC):
     @abstractmethod
     async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
         """Fetches and normalizes events, returning (normalized_events, optional_raw_items)."""
+
+    async def create_event(self, payload: EventCreateRequest) -> EventCreateResult:
+        """Creates or publishes an event on the target system if supported."""
+        raise NotImplementedError(f"Adapter '{self.source_type}' does not support creating events.")
 
     @abstractmethod
     async def fetch_main_groups(self) -> List[Dict[str, str]]:
@@ -449,10 +455,424 @@ class LinkedEventsAdapter(EventSourceAdapter):
         }
 
 
+def _char_str_to_utf16_hex(text: str) -> str:
+    """Replicates Townbase/Bubster `convertCharStrToUnicodeCodePointsInHex` for SHA-256 challenge auth."""
+    parts: List[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code <= 0xFFFF:
+            parts.append(format(code, "x"))
+        else:
+            adjusted = code - 0x10000
+            high = 0xD800 | (adjusted >> 10)
+            low = 0xDC00 | (adjusted & 0x3FF)
+            parts.append(f"{format(high, 'x')} {format(low, 'x')} ")
+    return "".join(parts)
+
+
+class MenoinfoAdapter(EventSourceAdapter):
+    """
+    Read/Write adapter for Townbase / Eventz.today portals (e.g. hame.menoinfo.fi).
+    - Read: fetches single-organization events via `/api/page/{organizer_id}/children-pages`
+      (or resolves `organizer_id` via `/api/search/internal-content-fetch?q=...`).
+    - Write: authenticates via Townbase SHA-256 challenge-response (`/api/user/challenge` +
+      `/api/user/login`) and creates events via `POST /api/page`.
+    """
+
+    source_type = "menoinfo"
+    supports_write = True
+
+    def __init__(self, tenant: TenantConfig):
+        self.tenant_id = tenant.id
+        self.tenant_name = tenant.name
+        self.source_type_configured = tenant.source_type
+        self.base_url = tenant.base_url.strip().rstrip("/")
+        self.mock_mode = tenant.mock_mode or "auto"
+        self.source_config: Dict[str, Any] = dict(tenant.source_config or {})
+        self.lang = str(self.source_config.get("lang") or "fi").strip()
+        self.country = str(self.source_config.get("country") or "FI").strip()
+        self.organizer_id: Optional[str] = (str(self.source_config.get("organizer_id")).strip() if self.source_config.get("organizer_id") else None)
+        self.organizer_name: Optional[str] = (str(self.source_config.get("organizer_name")).strip() if self.source_config.get("organizer_name") else None)
+        self.email: str = str(self.source_config.get("email") or "").strip()
+        self.password: str = str(self.source_config.get("password") or "")
+        self.default_save_as_draft: bool = bool(self.source_config.get("save_as_draft", True))
+        self._last_successful_sync: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+        self._is_online = False
+
+    def matches_tenant(self, tenant: TenantConfig) -> bool:
+        return (
+            tenant.source_type in ("menoinfo", "townbase")
+            and self.source_type_configured == tenant.source_type
+            and self.base_url == tenant.base_url.strip().rstrip("/")
+            and self.mock_mode == (tenant.mock_mode or "auto")
+            and self.tenant_name == tenant.name
+            and self.source_config == (tenant.source_config or {})
+        )
+
+    @property
+    def api_base(self) -> str:
+        if self.base_url.endswith("/api"):
+            return self.base_url
+        return f"{self.base_url}/api"
+
+    @property
+    def frontend_base(self) -> str:
+        if self.base_url.endswith("/api"):
+            return self.base_url[:-4]
+        return self.base_url
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.base_url and (self.organizer_id or self.organizer_name))
+
+    @property
+    def is_write_configured(self) -> bool:
+        return bool(self.base_url and self.email and self.password)
+
+    def _query_params(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"lang": self.lang, "country": self.country}
+        if extra:
+            params.update(extra)
+        return params
+
+    async def _resolve_organizer_id(self, client: httpx.AsyncClient) -> str:
+        if self.organizer_id:
+            return self.organizer_id
+        if not self.organizer_name:
+            raise ValueError("Menoinfo source_config requires 'organizer_id' or 'organizer_name'.")
+        res = await client.get(
+            f"{self.api_base}/search/internal-content-fetch",
+            params=self._query_params({"q": self.organizer_name}),
+        )
+        res.raise_for_status()
+        pages = res.json().get("pages", [])
+        for p in pages:
+            if isinstance(p, dict) and p.get("pageType") == "organizer" and p.get("_id"):
+                self.organizer_id = str(p["_id"])
+                return self.organizer_id
+        raise ValueError(f"Could not resolve Townbase organizer page for '{self.organizer_name}'.")
+
+    async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
+        if self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_configured):
+            logger.info("Using simulated menoinfo event feed (mock mode) for tenant=%s", self.tenant_id)
+            self._is_online = True
+            self._last_successful_sync = datetime.now()
+            events = self._generate_mock_events()
+            return events, [e.model_dump() for e in events]
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                org_id = await self._resolve_organizer_id(client)
+                res = await client.get(
+                    f"{self.api_base}/page/{org_id}/children-pages",
+                    params=self._query_params(),
+                )
+                res.raise_for_status()
+                payload = res.json()
+
+            pages = payload.get("pages", []) if isinstance(payload, dict) else []
+            raw_events = [p for p in pages if isinstance(p, dict) and p.get("pageType") == "event"]
+            normalized: List[EventDetail] = []
+            for item in raw_events:
+                try:
+                    normalized.append(self._normalize_item(item))
+                except Exception as exc:
+                    logger.warning("Skipping malformed Menoinfo event ID=%s (tenant=%s): %s", item.get("_id", "?"), self.tenant_id, exc)
+
+            normalized.sort(key=lambda x: x.start_time)
+            self._is_online = True
+            self._last_successful_sync = datetime.now()
+            self._last_error = None
+            return normalized, raw_events
+        except Exception as exc:
+            self._is_online = False
+            self._last_error = str(exc)
+            logger.error("Error fetching Menoinfo events for tenant=%s: %s", self.tenant_id, exc)
+            if self.mock_mode == "auto":
+                events = self._generate_mock_events()
+                return events, [e.model_dump() for e in events]
+            raise
+
+    def _normalize_item(self, item: Dict[str, Any]) -> EventDetail:
+        ev_id = str(item.get("_id") or item.get("id") or "")
+        alt_lang = (item.get("alt") or {}).get(self.lang, {}) if isinstance(item.get("alt"), dict) else {}
+        title = str(item.get("name") or alt_lang.get("name") or "Tapahtuma")
+
+        ev_meta = item.get("event") if isinstance(item.get("event"), dict) else {}
+        dates_list = ev_meta.get("dates") if isinstance(ev_meta.get("dates"), list) else []
+        first_date = dates_list[0] if dates_list and isinstance(dates_list[0], dict) else {}
+
+        start_raw = str(first_date.get("start") or ev_meta.get("start") or item.get("defaultStartDate") or datetime.now(HELSINKI_TZ).isoformat())
+        end_raw = first_date.get("end") or ev_meta.get("end") or item.get("defaultEndDate")
+
+        start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00")).astimezone(HELSINKI_TZ)
+        end_dt = datetime.fromisoformat(str(end_raw).replace("Z", "+00:00")).astimezone(HELSINKI_TZ) if end_raw else None
+
+        desc_html = item.get("descriptionLong") or alt_lang.get("descriptionLong") or item.get("descriptionShort") or alt_lang.get("descriptionShort") or ""
+        desc_clean = clean_html_text(str(desc_html))
+        short_desc = item.get("descriptionShort") or alt_lang.get("descriptionShort") or ""
+        short_body = str(short_desc).strip() if short_desc else (desc_clean[:180] + ("..." if len(desc_clean) > 180 else ""))
+
+        locations = item.get("locations") if isinstance(item.get("locations"), list) else []
+        loc0 = locations[0] if locations and isinstance(locations[0], dict) else {}
+        loc_alt = (loc0.get("alt") or {}).get(self.lang, {}) if isinstance(loc0.get("alt"), dict) else {}
+        address = loc0.get("address") or loc_alt.get("address")
+        venue = str(address).split(",")[0].strip() if address else str(item.get("ownerName") or self.tenant_name)
+
+        global_cats = item.get("globalContentCategories") if isinstance(item.get("globalContentCategories"), list) else []
+        raw_cats = item.get("categories") if isinstance(item.get("categories"), list) else []
+        categories = [str(c) for c in (global_cats or raw_cats)] or ["Yleinen"]
+        category = categories[0]
+
+        links = item.get("links") if isinstance(item.get("links"), list) else []
+        link_url = None
+        if links and isinstance(links[0], dict) and links[0].get("url"):
+            link_url = str(links[0]["url"])
+        elif ev_id and self.frontend_base:
+            link_url = f"{self.frontend_base}/{self.lang}-{self.country}/event/{ev_id}"
+
+        date_disp = format_date_display(start_dt)
+        time_disp = format_time_display(start_dt, end_dt)
+
+        return EventDetail(
+            id=ev_id or f"menoinfo-{int(start_dt.timestamp())}",
+            series_id=str(item.get("owner_id")) if item.get("owner_id") else None,
+            title=title,
+            start_time=start_dt.isoformat(),
+            end_time=end_dt.isoformat() if end_dt else None,
+            date_display=date_disp,
+            time_display=time_disp,
+            venue=venue,
+            venue_address=str(address) if address else None,
+            category=category,
+            categories=categories,
+            link_url=link_url,
+            description_raw_html=str(desc_html) if desc_html else None,
+            description_clean=desc_clean,
+            slide_snippets=SlideSnippets(
+                headline=title,
+                time_and_venue=f"{date_disp} {time_disp} — {venue}",
+                short_body=short_body,
+                contact_line=str(item.get("email")) if item.get("email") else None,
+                full_slide_block=f"{title}\n{date_disp} {time_disp} | {venue}\n\n{short_body}".strip(),
+            ),
+            rooms=[RoomReservation(room_id=str(loc0.get("location_id") or "0"), name=venue, public_name=venue, address=str(address) if address else None, is_primary=True)],
+            modified_at=str(item.get("modificationDate")) if item.get("modificationDate") else None,
+        )
+
+    async def _login(self, client: httpx.AsyncClient) -> None:
+        if not self.email or not self.password:
+            raise ValueError("Menoinfo credentials (email, password) are not configured.")
+
+        ch_res = await client.get(f"{self.api_base}/user/challenge", params=self._query_params())
+        ch_res.raise_for_status()
+        challenge = str((ch_res.json() or {}).get("challenge") or "")
+        if not challenge:
+            raise RuntimeError("Menoinfo challenge endpoint did not return a challenge.")
+
+        pw_hex = _char_str_to_utf16_hex(self.password)
+        pw_hash = hashlib.sha256(pw_hex.encode("utf-8")).hexdigest().upper()
+        combined = f"{pw_hash}{challenge.upper()}"
+        response_hash = hashlib.sha256(combined.encode("utf-8")).hexdigest().upper()
+
+        login_res = await client.post(
+            f"{self.api_base}/user/login",
+            params=self._query_params(),
+            json={"email": self.email, "challenge": challenge, "response": response_hash},
+        )
+        login_res.raise_for_status()
+
+    def build_create_payload(self, payload: EventCreateRequest) -> Dict[str, Any]:
+        start_dt = datetime.fromisoformat(payload.start_time.replace("Z", "+00:00"))
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=HELSINKI_TZ)
+        start_utc = start_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        end_utc = None
+        if payload.end_time:
+            end_dt = datetime.fromisoformat(payload.end_time.replace("Z", "+00:00"))
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=HELSINKI_TZ)
+            end_utc = end_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        desc_html = payload.description_html or (f"<p>{payload.short_description}</p>" if payload.short_description else f"<p>{payload.title}</p>")
+        desc_short = payload.short_description or clean_html_text(desc_html)[:160]
+        save_as_draft = self.default_save_as_draft if payload.save_as_draft is None else payload.save_as_draft
+
+        default_cats = self.source_config.get("default_categories") or []
+        default_cols = self.source_config.get("default_collections") or []
+        categories = payload.categories or [str(c) for c in default_cats]
+        collections = payload.collections or [str(c) for c in default_cols]
+
+        address_str = payload.venue_address or payload.venue or ""
+        locations: List[Dict[str, Any]] = []
+        if address_str:
+            loc_entry: Dict[str, Any] = {
+                "address": address_str,
+                "country": self.country,
+                "alt": {self.lang: {"address": address_str}},
+            }
+            if payload.lat is not None and payload.lng is not None:
+                loc_entry["lat"] = payload.lat
+                loc_entry["lng"] = payload.lng
+            locations.append(loc_entry)
+
+        event_obj: Dict[str, Any] = {
+            "datesType": "individual-dates",
+            "dates": [{"start": start_utc, **({"end": end_utc} if end_utc else {}), "isSoldOut": False}],
+            "start": start_utc,
+        }
+        if end_utc:
+            event_obj["end"] = end_utc
+
+        body: Dict[str, Any] = {
+            "pageType": "event",
+            "inLanguage": self.lang,
+            "languages": [self.lang],
+            "currentInputLang": self.lang,
+            "saveAsDraft": save_as_draft,
+            "alt": {
+                self.lang: {
+                    "name": payload.title,
+                    "descriptionLong": desc_html,
+                    "descriptionShort": desc_short,
+                }
+            },
+            "categories": categories,
+            "collections": collections,
+            "hashtags": payload.hashtags,
+            "hasLocation": bool(locations),
+            "locations": locations,
+            "event": event_obj,
+        }
+        if payload.email or self.email:
+            body["email"] = payload.email or self.email
+        if payload.link_url:
+            body["links"] = [{"name": payload.title, "url": payload.link_url}]
+        return body
+
+    async def create_event(self, payload: EventCreateRequest) -> EventCreateResult:
+        save_as_draft = self.default_save_as_draft if payload.save_as_draft is None else payload.save_as_draft
+        if self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_write_configured):
+            mock_id = f"menoinfo-mock-{int(time.time())}"
+            return EventCreateResult(
+                ok=True,
+                tenant_id=self.tenant_id,
+                external_id=mock_id,
+                external_url=f"{self.frontend_base}/{self.lang}-{self.country}/event/{mock_id}" if self.frontend_base else None,
+                save_as_draft=save_as_draft,
+                mock_mode=True,
+                raw_response={"page": {"_id": mock_id, "pageType": "event", "saveAsDraft": save_as_draft}},
+            )
+
+        body = self.build_create_payload(payload)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            await self._login(client)
+            res = await client.post(
+                f"{self.api_base}/page",
+                params=self._query_params(),
+                json=body,
+            )
+            res.raise_for_status()
+            data = res.json() if res.content else {}
+
+        page_obj = data.get("page", {}) if isinstance(data, dict) else {}
+        ext_id = str(page_obj.get("_id") or "") or None
+        ext_url = f"{self.frontend_base}/{self.lang}-{self.country}/event/{ext_id}" if (ext_id and self.frontend_base) else None
+        return EventCreateResult(
+            ok=True,
+            tenant_id=self.tenant_id,
+            external_id=ext_id,
+            external_url=ext_url,
+            save_as_draft=save_as_draft,
+            mock_mode=False,
+            raw_response=data if isinstance(data, dict) else None,
+        )
+
+    async def fetch_main_groups(self) -> List[Dict[str, str]]:
+        return [{"id": self.organizer_id or "1", "paaryhma": self.organizer_name or self.tenant_name}]
+
+    async def test_connection(self) -> Dict[str, Any]:
+        started = time.perf_counter()
+        is_mock = self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_configured)
+        try:
+            events, _ = await self.fetch_events()
+            groups = await self.fetch_main_groups()
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            return {
+                "ok": True,
+                "reachable": True,
+                "mock_mode": is_mock,
+                "events_count": len(events),
+                "main_groups_count": len(groups),
+                "main_groups": groups,
+                "sample_events": [e.title for e in events[:5]],
+                "response_time_ms": elapsed_ms,
+                "error": None,
+            }
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            return {
+                "ok": False,
+                "reachable": False,
+                "mock_mode": False,
+                "events_count": 0,
+                "main_groups_count": 0,
+                "main_groups": [],
+                "sample_events": [],
+                "response_time_ms": elapsed_ms,
+                "error": str(exc),
+            }
+
+    def get_health(self) -> Dict[str, Any]:
+        return {
+            "reachable": self._is_online,
+            "last_successful_sync": self._last_successful_sync.isoformat() if self._last_successful_sync else None,
+            "last_error": self._last_error,
+            "mock_mode": self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_configured),
+        }
+
+    def _generate_mock_events(self) -> List[EventDetail]:
+        now = datetime.now(HELSINKI_TZ).replace(hour=18, minute=0, second=0, microsecond=0) + timedelta(days=3)
+        end = now + timedelta(hours=1, minutes=30)
+        date_disp = format_date_display(now)
+        time_disp = format_time_display(now, end)
+        title = f"Menoinfo: Yhteislauluilta ({self.tenant_name})"
+        body = "Tervetuloa yhteiseen tapahtumaan. Simuloitu Menoinfo/Townbase-syöte."
+        return [
+            EventDetail(
+                id="menoinfo-mock-1",
+                title=title,
+                start_time=now.isoformat(),
+                end_time=end.isoformat(),
+                date_display=date_disp,
+                time_display=time_disp,
+                venue=self.tenant_name,
+                venue_address=None,
+                category="Musiikki",
+                categories=["Musiikki"],
+                link_url=None,
+                description_raw_html=f"<p>{body}</p>",
+                description_clean=body,
+                slide_snippets=SlideSnippets(
+                    headline=title,
+                    time_and_venue=f"{date_disp} {time_disp} — {self.tenant_name}",
+                    short_body=body,
+                    contact_line=self.email or None,
+                    full_slide_block=f"{title}\n{date_disp} {time_disp} | {self.tenant_name}\n\n{body}",
+                ),
+                rooms=[RoomReservation(room_id="1", name=self.tenant_name, public_name=self.tenant_name, is_primary=True)],
+            )
+        ]
+
+
 ADAPTER_REGISTRY = {
     "katrina": KatrinaAdapter,
     "kirkon-tapahtumat": KirkonTapahtumatAdapter,
     "linked-events": LinkedEventsAdapter,
+    "menoinfo": MenoinfoAdapter,
+    "townbase": MenoinfoAdapter,
 }
 
 

@@ -9,7 +9,11 @@ from .models import (
     MapsConfig,
     SourceConfig,
     EventDetail,
+    EventTargetOverride,
     KatrinaRawEvent,
+    MediaAsset,
+    PublishLogEntry,
+    PublishTargetConfig,
     SlideSnippets,
     RoomReservation,
     TenantConfig,
@@ -48,6 +52,10 @@ class DatabaseManager:
         self._memory_tenants: Dict[str, TenantConfig] = {}
         # tenant_id -> (status, error) of the last save, for the in-memory backend
         self._memory_sync_state: Dict[str, Tuple[str, Optional[str]]] = {}
+        self._memory_targets: Dict[str, Dict[str, PublishTargetConfig]] = {}
+        self._memory_overrides: Dict[str, Dict[Tuple[str, str], EventTargetOverride]] = {}
+        self._memory_publish_logs: Dict[str, List[PublishLogEntry]] = {}
+        self._memory_media: Dict[str, MediaAsset] = {}
 
     def _resolve_dsn(self) -> Optional[str]:
         database_url = os.getenv("DATABASE_URL", "").strip()
@@ -132,6 +140,7 @@ class DatabaseManager:
             api_bearer_key TEXT NOT NULL DEFAULT '',
             tunnus_issuer TEXT,
             tunnus_audience VARCHAR(128),
+            staff_groups JSONB NOT NULL DEFAULT '[]',
             mcp_enabled BOOLEAN NOT NULL DEFAULT TRUE,
             enabled BOOLEAN NOT NULL DEFAULT TRUE,
             is_default BOOLEAN NOT NULL DEFAULT FALSE,
@@ -175,6 +184,75 @@ class DatabaseManager:
             item_count INT NOT NULL DEFAULT 0,
             error_message TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS sieve_publish_targets (
+            tenant_id VARCHAR(64) NOT NULL,
+            id VARCHAR(64) NOT NULL,
+            name TEXT NOT NULL,
+            target_type VARCHAR(64) NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            default_publish_state VARCHAR(16) NOT NULL DEFAULT 'draft',
+            config JSONB NOT NULL DEFAULT '{}',
+            credentials JSONB NOT NULL DEFAULT '{}',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, id)
+        );
+
+        CREATE TABLE IF NOT EXISTS sieve_event_overrides (
+            tenant_id VARCHAR(64) NOT NULL,
+            event_id VARCHAR(64) NOT NULL,
+            target_id VARCHAR(64) NOT NULL,
+            included BOOLEAN NOT NULL DEFAULT TRUE,
+            publish_state VARCHAR(16) NOT NULL DEFAULT 'draft',
+            title_override TEXT,
+            description_override TEXT,
+            short_description_override TEXT,
+            venue_override TEXT,
+            link_url_override TEXT,
+            image_url TEXT,
+            image_asset_id VARCHAR(64),
+            image_alt TEXT,
+            target_categories JSONB NOT NULL DEFAULT '[]',
+            target_collections JSONB NOT NULL DEFAULT '[]',
+            extra_fields JSONB NOT NULL DEFAULT '{}',
+            updated_by TEXT,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, event_id, target_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS sieve_publish_logs (
+            id VARCHAR(64) PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            event_id VARCHAR(64) NOT NULL,
+            target_id VARCHAR(64) NOT NULL,
+            action VARCHAR(32) NOT NULL,
+            status VARCHAR(16) NOT NULL,
+            external_event_id TEXT,
+            external_url TEXT,
+            response_status INT,
+            error_message TEXT,
+            payload_snapshot JSONB,
+            triggered_by TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            completed_at TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_sieve_publish_logs_event ON sieve_publish_logs (tenant_id, event_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sieve_publish_logs_target ON sieve_publish_logs (tenant_id, target_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS sieve_media_assets (
+            id VARCHAR(64) PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            event_id VARCHAR(64),
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            size_bytes INT NOT NULL,
+            storage_backend VARCHAR(16) NOT NULL,
+            storage_key TEXT NOT NULL,
+            public_url TEXT NOT NULL,
+            created_by TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
         """
         migration_query = """
         ALTER TABLE katrina_tenants
@@ -193,6 +271,8 @@ class DatabaseManager:
             ADD COLUMN IF NOT EXISTS tunnus_issuer TEXT;
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS tunnus_audience VARCHAR(128);
+        ALTER TABLE katrina_tenants
+            ADD COLUMN IF NOT EXISTS staff_groups JSONB NOT NULL DEFAULT '[]';
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS mcp_enabled BOOLEAN NOT NULL DEFAULT TRUE;
         ALTER TABLE katrina_events_cache
@@ -245,6 +325,9 @@ class DatabaseManager:
         raw_sources = row.get("sources")  # asyncpg.Record and dict both support get()
         if isinstance(raw_sources, str):
             raw_sources = json.loads(raw_sources)
+        raw_groups = row.get("staff_groups") if hasattr(row, "get") else row["staff_groups"] if "staff_groups" in row.keys() else []
+        if isinstance(raw_groups, str):
+            raw_groups = json.loads(raw_groups)
         return TenantConfig(
             id=row["id"],
             name=row["name"],
@@ -264,6 +347,7 @@ class DatabaseManager:
             api_bearer_key=row["api_bearer_key"] or "",
             tunnus_issuer=row["tunnus_issuer"],
             tunnus_audience=row["tunnus_audience"],
+            staff_groups=[str(g) for g in (raw_groups or [])] if isinstance(raw_groups, list) else [],
             mcp_enabled=True if row["mcp_enabled"] is None else bool(row["mcp_enabled"]),
             enabled=bool(row["enabled"]),
             is_default=bool(row["is_default"]),
@@ -313,7 +397,7 @@ class DatabaseManager:
                         SELECT id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                events_endpoint, groups_endpoint, mock_mode,
                                auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                               mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
+                               staff_groups, mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
                         FROM katrina_tenants
                         ORDER BY is_default DESC, name ASC;
                         """
@@ -336,7 +420,7 @@ class DatabaseManager:
                         SELECT id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                events_endpoint, groups_endpoint, mock_mode,
                                auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                               mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
+                               staff_groups, mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
                         FROM katrina_tenants
                         WHERE id = $1;
                         """,
@@ -403,12 +487,12 @@ class DatabaseManager:
                                 id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                 events_endpoint, groups_endpoint, mock_mode,
                                 auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                                mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
+                                staff_groups, mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources
                             ) VALUES (
                                 $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10,
                                 $11, $12, $13,
                                 $14, $15, $16, $17,
-                                $18, $19, $20, $21, $22, $23, $24::jsonb
+                                $18::jsonb, $19, $20, $21, $22, $23, $24, $25::jsonb
                             )
                             ON CONFLICT (id) DO UPDATE SET
                                 name = EXCLUDED.name,
@@ -427,6 +511,7 @@ class DatabaseManager:
                                 api_bearer_key = EXCLUDED.api_bearer_key,
                                 tunnus_issuer = EXCLUDED.tunnus_issuer,
                                 tunnus_audience = EXCLUDED.tunnus_audience,
+                                staff_groups = EXCLUDED.staff_groups,
                                 mcp_enabled = EXCLUDED.mcp_enabled,
                                 enabled = EXCLUDED.enabled,
                                 is_default = EXCLUDED.is_default,
@@ -436,7 +521,7 @@ class DatabaseManager:
                             RETURNING id, name, source_type, source_config, maps_config, base_url, srktunnus, srknimi, tunnus, paaryhma,
                                       events_endpoint, groups_endpoint, mock_mode,
                                       auth_mode, api_bearer_key, tunnus_issuer, tunnus_audience,
-                                      mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources;
+                                      staff_groups, mcp_enabled, enabled, is_default, public_url, created_at, updated_at, sources;
                             """,
                             normalized_tenant.id,
                             normalized_tenant.name,
@@ -455,6 +540,7 @@ class DatabaseManager:
                             normalized_tenant.api_bearer_key,
                             normalized_tenant.tunnus_issuer,
                             normalized_tenant.tunnus_audience,
+                            json.dumps(normalized_tenant.staff_groups or []),
                             normalized_tenant.mcp_enabled,
                             normalized_tenant.enabled,
                             normalized_tenant.is_default,
@@ -752,6 +838,419 @@ class DatabaseManager:
             "item_count": mem_count,
             "error": mem_error or self.last_error,
         }
+
+    # --- Publish Targets, Event Overrides, Publish Logs & Media Assets ---
+
+    @staticmethod
+    def _parse_json_field(val: Any, default: Any) -> Any:
+        if val is None:
+            return default
+        if isinstance(val, str):
+            try:
+                return json.loads(val)
+            except Exception:
+                return default
+        return val
+
+    @classmethod
+    def _row_to_target(cls, row: Any) -> PublishTargetConfig:
+        return PublishTargetConfig(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            name=row["name"],
+            target_type=row["target_type"],
+            enabled=bool(row["enabled"]),
+            default_publish_state=row["default_publish_state"] or "draft",
+            config=cls._parse_json_field(row["config"], {}),
+            credentials=cls._parse_json_field(row["credentials"], {}),
+            created_at=row["created_at"].isoformat() if row["created_at"] else None,
+            updated_at=row["updated_at"].isoformat() if row["updated_at"] else None,
+        )
+
+    async def list_targets(self, tenant_id: str) -> List[PublishTargetConfig]:
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        "SELECT * FROM sieve_publish_targets WHERE tenant_id = $1 ORDER BY name ASC;",
+                        tenant_id,
+                    )
+                    return [self._row_to_target(r) for r in rows]
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Error listing targets for tenant=%s: %s", tenant_id, exc)
+        targets = list(self._memory_targets.get(tenant_id, {}).values())
+        targets.sort(key=lambda t: t.name.lower())
+        return targets
+
+    async def get_target(self, tenant_id: str, target_id: str) -> Optional[PublishTargetConfig]:
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        "SELECT * FROM sieve_publish_targets WHERE tenant_id = $1 AND id = $2;",
+                        tenant_id,
+                        target_id,
+                    )
+                    return self._row_to_target(row) if row else None
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Error fetching target=%s for tenant=%s: %s", target_id, tenant_id, exc)
+        return self._memory_targets.get(tenant_id, {}).get(target_id)
+
+    async def upsert_target(self, target: PublishTargetConfig) -> PublishTargetConfig:
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        normalized = target.model_copy(update={
+            "created_at": target.created_at or now_iso,
+            "updated_at": now_iso,
+        })
+        self._memory_targets.setdefault(normalized.tenant_id, {})[normalized.id] = normalized
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        """
+                        INSERT INTO sieve_publish_targets (
+                            tenant_id, id, name, target_type, enabled, default_publish_state,
+                            config, credentials, created_at, updated_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)
+                        ON CONFLICT (tenant_id, id) DO UPDATE SET
+                            name = EXCLUDED.name,
+                            target_type = EXCLUDED.target_type,
+                            enabled = EXCLUDED.enabled,
+                            default_publish_state = EXCLUDED.default_publish_state,
+                            config = EXCLUDED.config,
+                            credentials = EXCLUDED.credentials,
+                            updated_at = EXCLUDED.updated_at
+                        RETURNING *;
+                        """,
+                        normalized.tenant_id,
+                        normalized.id,
+                        normalized.name,
+                        normalized.target_type,
+                        normalized.enabled,
+                        normalized.default_publish_state,
+                        json.dumps(normalized.config or {}),
+                        json.dumps(normalized.credentials or {}),
+                        now,
+                        now,
+                    )
+                    if row:
+                        saved = self._row_to_target(row)
+                        self._memory_targets[normalized.tenant_id][normalized.id] = saved
+                        return saved
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Error upserting target=%s for tenant=%s: %s", normalized.id, normalized.tenant_id, exc)
+        return normalized
+
+    async def delete_target(self, tenant_id: str, target_id: str) -> bool:
+        removed = bool(self._memory_targets.get(tenant_id, {}).pop(target_id, None))
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    res = await conn.execute(
+                        "DELETE FROM sieve_publish_targets WHERE tenant_id = $1 AND id = $2;",
+                        tenant_id,
+                        target_id,
+                    )
+                    return res.endswith("1") or removed
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Error deleting target=%s for tenant=%s: %s", target_id, tenant_id, exc)
+        return removed
+
+    @classmethod
+    def _row_to_override(cls, row: Any) -> EventTargetOverride:
+        return EventTargetOverride(
+            tenant_id=row["tenant_id"],
+            event_id=row["event_id"],
+            target_id=row["target_id"],
+            included=bool(row["included"]),
+            publish_state=row["publish_state"] or "draft",
+            title_override=row["title_override"],
+            description_override=row["description_override"],
+            short_description_override=row["short_description_override"],
+            venue_override=row["venue_override"],
+            link_url_override=row["link_url_override"],
+            image_url=row["image_url"],
+            image_asset_id=row["image_asset_id"],
+            image_alt=row["image_alt"],
+            target_categories=cls._parse_json_field(row["target_categories"], []),
+            target_collections=cls._parse_json_field(row["target_collections"], []),
+            extra_fields=cls._parse_json_field(row["extra_fields"], {}),
+            updated_by=row["updated_by"],
+            updated_at=row["updated_at"].isoformat() if row["updated_at"] else None,
+        )
+
+    async def list_overrides_for_event(self, tenant_id: str, event_id: str) -> List[EventTargetOverride]:
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        "SELECT * FROM sieve_event_overrides WHERE tenant_id = $1 AND event_id = $2;",
+                        tenant_id,
+                        event_id,
+                    )
+                    return [self._row_to_override(r) for r in rows]
+            except Exception as exc:
+                self.last_error = str(exc)
+        return [
+            ov for (eid, _), ov in self._memory_overrides.get(tenant_id, {}).items() if eid == event_id
+        ]
+
+    async def list_overrides_for_tenant(self, tenant_id: str) -> List[EventTargetOverride]:
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        "SELECT * FROM sieve_event_overrides WHERE tenant_id = $1;",
+                        tenant_id,
+                    )
+                    return [self._row_to_override(r) for r in rows]
+            except Exception as exc:
+                self.last_error = str(exc)
+        return list(self._memory_overrides.get(tenant_id, {}).values())
+
+    async def get_override(self, tenant_id: str, event_id: str, target_id: str) -> Optional[EventTargetOverride]:
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        "SELECT * FROM sieve_event_overrides WHERE tenant_id = $1 AND event_id = $2 AND target_id = $3;",
+                        tenant_id,
+                        event_id,
+                        target_id,
+                    )
+                    return self._row_to_override(row) if row else None
+            except Exception as exc:
+                self.last_error = str(exc)
+        return self._memory_overrides.get(tenant_id, {}).get((event_id, target_id))
+
+    async def upsert_override(self, ov: EventTargetOverride) -> EventTargetOverride:
+        now = datetime.now(timezone.utc)
+        normalized = ov.model_copy(update={"updated_at": now.isoformat()})
+        self._memory_overrides.setdefault(normalized.tenant_id, {})[(normalized.event_id, normalized.target_id)] = normalized
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        """
+                        INSERT INTO sieve_event_overrides (
+                            tenant_id, event_id, target_id, included, publish_state,
+                            title_override, description_override, short_description_override,
+                            venue_override, link_url_override, image_url, image_asset_id, image_alt,
+                            target_categories, target_collections, extra_fields, updated_by, updated_at
+                        ) VALUES (
+                            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                            $14::jsonb, $15::jsonb, $16::jsonb, $17, $18
+                        )
+                        ON CONFLICT (tenant_id, event_id, target_id) DO UPDATE SET
+                            included = EXCLUDED.included,
+                            publish_state = EXCLUDED.publish_state,
+                            title_override = EXCLUDED.title_override,
+                            description_override = EXCLUDED.description_override,
+                            short_description_override = EXCLUDED.short_description_override,
+                            venue_override = EXCLUDED.venue_override,
+                            link_url_override = EXCLUDED.link_url_override,
+                            image_url = EXCLUDED.image_url,
+                            image_asset_id = EXCLUDED.image_asset_id,
+                            image_alt = EXCLUDED.image_alt,
+                            target_categories = EXCLUDED.target_categories,
+                            target_collections = EXCLUDED.target_collections,
+                            extra_fields = EXCLUDED.extra_fields,
+                            updated_by = EXCLUDED.updated_by,
+                            updated_at = EXCLUDED.updated_at
+                        RETURNING *;
+                        """,
+                        normalized.tenant_id,
+                        normalized.event_id,
+                        normalized.target_id,
+                        normalized.included,
+                        normalized.publish_state,
+                        normalized.title_override,
+                        normalized.description_override,
+                        normalized.short_description_override,
+                        normalized.venue_override,
+                        normalized.link_url_override,
+                        normalized.image_url,
+                        normalized.image_asset_id,
+                        normalized.image_alt,
+                        json.dumps(normalized.target_categories or []),
+                        json.dumps(normalized.target_collections or []),
+                        json.dumps(normalized.extra_fields or {}),
+                        normalized.updated_by,
+                        now,
+                    )
+                    if row:
+                        saved = self._row_to_override(row)
+                        self._memory_overrides[normalized.tenant_id][(normalized.event_id, normalized.target_id)] = saved
+                        return saved
+            except Exception as exc:
+                self.last_error = str(exc)
+        return normalized
+
+    async def delete_override(self, tenant_id: str, event_id: str, target_id: str) -> bool:
+        removed = bool(self._memory_overrides.get(tenant_id, {}).pop((event_id, target_id), None))
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    res = await conn.execute(
+                        "DELETE FROM sieve_event_overrides WHERE tenant_id = $1 AND event_id = $2 AND target_id = $3;",
+                        tenant_id,
+                        event_id,
+                        target_id,
+                    )
+                    return res.endswith("1") or removed
+            except Exception as exc:
+                self.last_error = str(exc)
+        return removed
+
+    @classmethod
+    def _row_to_publish_log(cls, row: Any) -> PublishLogEntry:
+        return PublishLogEntry(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            event_id=row["event_id"],
+            target_id=row["target_id"],
+            action=row["action"],
+            status=row["status"],
+            external_event_id=row["external_event_id"],
+            external_url=row["external_url"],
+            response_status=row["response_status"],
+            error_message=row["error_message"],
+            payload_snapshot=cls._parse_json_field(row["payload_snapshot"], None),
+            triggered_by=row["triggered_by"],
+            created_at=row["created_at"].isoformat() if row["created_at"] else "",
+            completed_at=row["completed_at"].isoformat() if row["completed_at"] else None,
+        )
+
+    async def add_publish_log(self, entry: PublishLogEntry) -> PublishLogEntry:
+        self._memory_publish_logs.setdefault(entry.tenant_id, []).insert(0, entry)
+        if self.is_connected and self.pool:
+            try:
+                created_dt = datetime.fromisoformat(entry.created_at) if entry.created_at else datetime.now(timezone.utc)
+                completed_dt = datetime.fromisoformat(entry.completed_at) if entry.completed_at else None
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO sieve_publish_logs (
+                            id, tenant_id, event_id, target_id, action, status,
+                            external_event_id, external_url, response_status, error_message,
+                            payload_snapshot, triggered_by, created_at, completed_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14);
+                        """,
+                        entry.id,
+                        entry.tenant_id,
+                        entry.event_id,
+                        entry.target_id,
+                        entry.action,
+                        entry.status,
+                        entry.external_event_id,
+                        entry.external_url,
+                        entry.response_status,
+                        entry.error_message,
+                        json.dumps(entry.payload_snapshot) if entry.payload_snapshot is not None else None,
+                        entry.triggered_by,
+                        created_dt,
+                        completed_dt,
+                    )
+            except Exception as exc:
+                self.last_error = str(exc)
+        return entry
+
+    async def list_publish_logs(
+        self,
+        tenant_id: str,
+        event_id: Optional[str] = None,
+        target_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[PublishLogEntry]:
+        if self.is_connected and self.pool:
+            try:
+                clauses = ["tenant_id = $1"]
+                params: List[Any] = [tenant_id]
+                if event_id:
+                    params.append(event_id)
+                    clauses.append(f"event_id = ${len(params)}")
+                if target_id:
+                    params.append(target_id)
+                    clauses.append(f"target_id = ${len(params)}")
+                if status:
+                    params.append(status)
+                    clauses.append(f"status = ${len(params)}")
+                params.append(limit)
+                sql = f"SELECT * FROM sieve_publish_logs WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ${len(params)};"
+                async with self.pool.acquire() as conn:
+                    rows = await conn.fetch(sql, *params)
+                    return [self._row_to_publish_log(r) for r in rows]
+            except Exception as exc:
+                self.last_error = str(exc)
+
+        logs = list(self._memory_publish_logs.get(tenant_id, []))
+        if event_id:
+            logs = [l for l in logs if l.event_id == event_id]
+        if target_id:
+            logs = [l for l in logs if l.target_id == target_id]
+        if status:
+            logs = [l for l in logs if l.status == status]
+        return logs[:limit]
+
+    async def save_media_asset(self, asset: MediaAsset) -> MediaAsset:
+        self._memory_media[asset.id] = asset
+        if self.is_connected and self.pool:
+            try:
+                created_dt = datetime.fromisoformat(asset.created_at) if asset.created_at else datetime.now(timezone.utc)
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO sieve_media_assets (
+                            id, tenant_id, event_id, filename, content_type, size_bytes,
+                            storage_backend, storage_key, public_url, created_by, created_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
+                        """,
+                        asset.id,
+                        asset.tenant_id,
+                        asset.event_id,
+                        asset.filename,
+                        asset.content_type,
+                        asset.size_bytes,
+                        asset.storage_backend,
+                        asset.storage_key,
+                        asset.public_url,
+                        asset.created_by,
+                        created_dt,
+                    )
+            except Exception as exc:
+                self.last_error = str(exc)
+        return asset
+
+    async def get_media_asset(self, asset_id: str) -> Optional[MediaAsset]:
+        if asset_id in self._memory_media:
+            return self._memory_media[asset_id]
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow("SELECT * FROM sieve_media_assets WHERE id = $1;", asset_id)
+                    if row:
+                        return MediaAsset(
+                            id=row["id"],
+                            tenant_id=row["tenant_id"],
+                            event_id=row["event_id"],
+                            filename=row["filename"],
+                            content_type=row["content_type"],
+                            size_bytes=int(row["size_bytes"]),
+                            storage_backend=row["storage_backend"],
+                            storage_key=row["storage_key"],
+                            public_url=row["public_url"],
+                            created_by=row["created_by"],
+                            created_at=row["created_at"].isoformat() if row["created_at"] else "",
+                        )
+            except Exception as exc:
+                self.last_error = str(exc)
+        return None
 
 
 db_manager = DatabaseManager()
