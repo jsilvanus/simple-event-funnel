@@ -330,10 +330,12 @@ async def authenticate_admin(
     2. OIDC Public Client JWT with group->role mapping (katrina-superuser -> admin)
     If neither ADMIN_TOKEN nor ADMIN_OIDC_CLIENT_ID is configured, allows open access.
     """
-    legacy_token = os.getenv("ADMIN_TOKEN", "").strip()
+    legacy_tokens = [
+        t for t in (os.getenv("ADMIN_TOKEN", "").strip(), os.getenv("ADMIN_BEARER_TOKEN", "").strip()) if t
+    ]
     oidc_cfg = get_admin_oidc_config()
 
-    if not legacy_token and not oidc_cfg["enabled"]:
+    if not legacy_tokens and not oidc_cfg["enabled"]:
         return {
             "auth_required": False,
             "authenticated": True,
@@ -346,10 +348,10 @@ async def authenticate_admin(
         bearer_val = authorization[7:].strip()
     header_val = (x_admin_token or "").strip()
 
-    # 1. Legacy ADMIN_TOKEN check
-    if legacy_token:
+    # 1. Legacy ADMIN_TOKEN / ADMIN_BEARER_TOKEN check
+    if legacy_tokens:
         candidate = header_val or bearer_val
-        if candidate and hmac.compare_digest(candidate, legacy_token):
+        if candidate and any(hmac.compare_digest(candidate, lt) for lt in legacy_tokens):
             return {
                 "auth_required": True,
                 "authenticated": True,

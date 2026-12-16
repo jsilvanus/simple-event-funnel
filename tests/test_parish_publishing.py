@@ -14,6 +14,7 @@ from src.database import db_manager
 @pytest.fixture(autouse=True)
 def reset_state(monkeypatch):
     monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("ADMIN_BEARER_TOKEN", raising=False)
     monkeypatch.delenv("ADMIN_OIDC_CLIENT_ID", raising=False)
     monkeypatch.delenv("PARISH_OIDC_CLIENT_ID", raising=False)
     db_manager._memory_tenants.clear()
@@ -442,5 +443,66 @@ def test_parish_toggle_katrina_and_kirkon_tapahtumat_separately():
             stored = await db_manager.get_tenant("srk-src")
             kt_src = next(s for s in stored.sources if s.type == "kirkon-tapahtumat")
             assert kt_src.source_config["bearer_token"] == "kt-secret-token-42"
+
+    asyncio.run(_run())
+
+
+def test_parish_self_settings_and_admin_bearer_token(monkeypatch):
+    monkeypatch.setenv("ADMIN_BEARER_TOKEN", "staging-agent-bearer-xyz")
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Admin endpoint requires ADMIN_BEARER_TOKEN
+            assert (await client.get("/api/v1/admin/tenants")).status_code == 401
+            create_res = await client.post(
+                "/api/v1/admin/tenants",
+                headers={"Authorization": "Bearer staging-agent-bearer-xyz"},
+                json={
+                    "id": "srk-set",
+                    "name": "Initial Parish",
+                    "source_type": "katrina",
+                    "base_url": "https://www.katrina.fi/data/srk/riihimaki/lehteen",
+                    "mock_mode": "always",
+                    "enabled": True,
+                },
+            )
+            assert create_res.status_code == 201
+
+            # Parish updates its own settings (name, maps, mcp_enabled) without slug/enabled
+            upd = await client.put(
+                "/api/v1/parish/srk-set/settings",
+                json={
+                    "id": "hacked-slug",
+                    "enabled": False,
+                    "name": "Updated Parish Name",
+                    "public_url": "https://events.example.fi",
+                    "mcp_enabled": False,
+                    "maps": {
+                        "enabled": True,
+                        "base_url": "https://maps.example.fi",
+                        "bearer_token": "map-secret-123",
+                        "tenant": "srk-set",
+                    },
+                },
+            )
+            assert upd.status_code == 200
+            s = upd.json()["settings"]
+            assert s["id"] == "srk-set"
+            assert s["name"] == "Updated Parish Name"
+            assert s["mcp_enabled"] is False
+            assert s["maps"]["enabled"] is True
+            assert s["maps"]["has_bearer_token"] is True
+            assert "map-secret-123" not in json.dumps(s)
+
+            # Updating maps without bearer_token preserves existing map token, and tenant remains enabled
+            upd2 = await client.put(
+                "/api/v1/parish/srk-set/settings",
+                json={"maps": {"enabled": True, "base_url": "https://maps2.example.fi", "bearer_token": ""}},
+            )
+            assert upd2.status_code == 200
+            stored = await db_manager.get_tenant("srk-set")
+            assert stored.id == "srk-set"
+            assert stored.enabled is True
+            assert stored.maps.bearer_token == "map-secret-123"
 
     asyncio.run(_run())

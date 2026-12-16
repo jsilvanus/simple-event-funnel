@@ -16,6 +16,8 @@ from .models import (
     EventTargetOverride,
     EventTargetOverrideRequest,
     MediaAsset,
+    MapsConfig,
+    ParishSettingsUpdateRequest,
     ParishSourceCredentialsUpdate,
     ParishSourcesUpdateRequest,
     PublishLogEntry,
@@ -202,6 +204,22 @@ async def parish_context(ctx: Dict[str, Any] = Depends(require_parish_read)):
             "source_email": src_cfg.get("email") or None,
         },
         "sources_config": _build_parish_sources_view(tenant),
+        "settings": {
+            "id": tenant.id,
+            "name": tenant.name,
+            "public_url": tenant.public_url or "",
+            "auth_mode": tenant.auth_mode,
+            "has_api_bearer_key": bool(tenant.api_bearer_key),
+            "tunnus_issuer": tenant.tunnus_issuer or "",
+            "tunnus_audience": tenant.tunnus_audience or "",
+            "mcp_enabled": tenant.mcp_enabled,
+            "maps": {
+                "enabled": bool(tenant.maps.enabled),
+                "base_url": tenant.maps.base_url or "",
+                "has_bearer_token": bool(tenant.maps.bearer_token),
+                "tenant": tenant.maps.tenant or "",
+            },
+        },
         "targets": [_to_target_view(t) for t in targets],
         "sync_status": sync_status,
         "user": ctx["auth"].get("user"),
@@ -268,6 +286,56 @@ async def update_parish_sources(
 
     saved = await db_manager.upsert_tenant(tenant.model_copy(update={"sources": sources}))
     return {"ok": True, "tenant_id": saved.id, "sources_config": _build_parish_sources_view(saved)}
+
+
+@router.put("/api/v1/parish/{tenant_id}/settings")
+async def update_parish_settings(
+    payload: ParishSettingsUpdateRequest,
+    ctx: Dict[str, Any] = Depends(require_parish_config),
+):
+    """Updates parish-owned settings (name, public_url, auth_mode, mcp_enabled, maps) without slug or activation controls."""
+    tenant: TenantConfig = ctx["tenant"]
+    updates: Dict[str, Any] = {}
+    if payload.name is not None:
+        updates["name"] = payload.name.strip()
+    if payload.public_url is not None:
+        updates["public_url"] = payload.public_url.strip() or None
+    if payload.auth_mode is not None:
+        updates["auth_mode"] = payload.auth_mode
+    if payload.api_bearer_key is not None and payload.api_bearer_key.strip():
+        updates["api_bearer_key"] = payload.api_bearer_key.strip()
+    if payload.tunnus_issuer is not None:
+        updates["tunnus_issuer"] = payload.tunnus_issuer.strip().rstrip("/") or None
+    if payload.tunnus_audience is not None:
+        updates["tunnus_audience"] = payload.tunnus_audience.strip() or None
+    if payload.mcp_enabled is not None:
+        updates["mcp_enabled"] = payload.mcp_enabled
+    if payload.maps is not None:
+        merged_maps = payload.maps.model_copy()
+        if not merged_maps.bearer_token and tenant.maps and tenant.maps.bearer_token:
+            merged_maps = merged_maps.model_copy(update={"bearer_token": tenant.maps.bearer_token})
+        updates["maps"] = merged_maps
+
+    saved = await db_manager.upsert_tenant(tenant.model_copy(update=updates))
+    return {
+        "ok": True,
+        "settings": {
+            "id": saved.id,
+            "name": saved.name,
+            "public_url": saved.public_url or "",
+            "auth_mode": saved.auth_mode,
+            "has_api_bearer_key": bool(saved.api_bearer_key),
+            "tunnus_issuer": saved.tunnus_issuer or "",
+            "tunnus_audience": saved.tunnus_audience or "",
+            "mcp_enabled": saved.mcp_enabled,
+            "maps": {
+                "enabled": bool(saved.maps.enabled),
+                "base_url": saved.maps.base_url or "",
+                "has_bearer_token": bool(saved.maps.bearer_token),
+                "tenant": saved.maps.tenant or "",
+            },
+        },
+    }
 
 
 @router.put("/api/v1/parish/{tenant_id}/source-credentials")

@@ -519,6 +519,18 @@ class ParishSourcesUpdateRequest(BaseModel):
     kirkon_tapahtumat: Optional[ParishKirkonSourceUpdate] = None
 
 
+class ParishSettingsUpdateRequest(BaseModel):
+    """Parish self-service settings (excludes slug/id, enabled, and is_default)."""
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    public_url: Optional[str] = None
+    auth_mode: Optional[Literal["none", "bearer", "tunnus"]] = None
+    api_bearer_key: Optional[str] = Field(None, description="Write-only consumer bearer key (empty keeps existing)")
+    tunnus_issuer: Optional[str] = None
+    tunnus_audience: Optional[str] = None
+    mcp_enabled: Optional[bool] = None
+    maps: Optional[MapsConfig] = Field(None, description="Per-tenant map settings (empty bearer_token keeps existing)")
+
+
 class PublishTargetConfig(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
     tenant_id: str

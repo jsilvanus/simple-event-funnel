@@ -1266,7 +1266,7 @@ async def admin_auth_status(
     authorization: Optional[str] = Header(None, alias="Authorization"),
 ):
     """Reports admin auth configuration (legacy + OIDC public client) and current caller status."""
-    legacy_enabled = bool(os.getenv("ADMIN_TOKEN", "").strip())
+    legacy_enabled = bool(os.getenv("ADMIN_TOKEN", "").strip() or os.getenv("ADMIN_BEARER_TOKEN", "").strip())
     oidc_cfg = get_admin_oidc_config()
     oidc_public = {
         "enabled": oidc_cfg["enabled"],

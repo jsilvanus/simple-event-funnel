@@ -184,6 +184,7 @@
     <div class="actions">
       <select id="tenantSelector" aria-label="Select parish" class="hidden" style="width:auto;"></select>
       <button id="syncBtn" type="button">Sync Now</button>
+      <button id="settingsBtn" type="button">Parish Settings</button>
       <button id="targetsBtn" type="button">Targets &amp; Tokens</button>
       <button id="logsBtn" type="button">Publish Log</button>
       <button id="signOutBtn" type="button" class="hidden">Sign Out</button>
@@ -404,6 +405,85 @@
     </div>
   </dialog>
 
+  <!-- Parish Settings Modal (no slug editing or activation controls) -->
+  <dialog id="settingsDialog" aria-labelledby="settingsDialogTitle">
+    <div class="modal-head">
+      <h2 id="settingsDialogTitle">Parish Settings <span id="setSlugBadge" class="badge"></span></h2>
+      <button type="button" onclick="document.getElementById('settingsDialog').close()">Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="settingsDialogNotice" class="status-msg hidden" role="status"></div>
+      <section class="card">
+        <h3 style="margin-top:0;">General</h3>
+        <div class="grid-2">
+          <div>
+            <label for="setNameInput">Display Name</label>
+            <input id="setNameInput" placeholder="Parish Name">
+          </div>
+          <div>
+            <label for="setPublicUrlInput">Public URL</label>
+            <input id="setPublicUrlInput" placeholder="https://events.riihimaenseurakunta.fi">
+          </div>
+        </div>
+      </section>
+      <section class="card">
+        <h3 style="margin-top:0;">Consumer API Auth &amp; MCP</h3>
+        <div class="grid-2">
+          <div>
+            <label for="setAuthModeInput">API Auth Mode</label>
+            <select id="setAuthModeInput">
+              <option value="none">none (Public)</option>
+              <option value="bearer">bearer (API Key)</option>
+              <option value="tunnus">tunnus (OIDC JWT)</option>
+            </select>
+          </div>
+          <div>
+            <label for="setBearerKeyInput">Consumer API Bearer Key (write-only) <span id="setBearerStatus" class="badge"></span></label>
+            <input id="setBearerKeyInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <div>
+            <label for="setTunnusIssuerInput">Tunnus Issuer URL</label>
+            <input id="setTunnusIssuerInput" placeholder="https://tunnus.riihimaenseurakunta.fi">
+          </div>
+          <div>
+            <label for="setTunnusAudienceInput">Tunnus Audience</label>
+            <input id="setTunnusAudienceInput" placeholder="simple-event-funnel">
+          </div>
+        </div>
+        <div style="margin-top:0.65rem;">
+          <label style="display:inline-flex;align-items:center;gap:0.4rem;margin:0;color:var(--text);">
+            <input id="setMcpEnabledInput" type="checkbox" style="width:auto;"> Enable public MCP endpoint
+          </label>
+        </div>
+      </section>
+      <section class="card">
+        <h3 style="margin-top:0;">Maps</h3>
+        <div style="margin-bottom:0.65rem;">
+          <label style="display:inline-flex;align-items:center;gap:0.4rem;margin:0;color:var(--text);">
+            <input id="setMapsEnabledInput" type="checkbox" style="width:auto;"> Enable map views for this parish
+          </label>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label for="setMapsBaseUrlInput">Map API Base URL</label>
+            <input id="setMapsBaseUrlInput" placeholder="https://...">
+          </div>
+          <div>
+            <label for="setMapsTokenInput">Map API Bearer Token (write-only) <span id="setMapsTokenStatus" class="badge"></span></label>
+            <input id="setMapsTokenInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <div>
+            <label for="setMapsTenantInput">Upstream Map Tenant (optional)</label>
+            <input id="setMapsTenantInput" placeholder="Leave blank for token default">
+          </div>
+        </div>
+      </section>
+      <div class="actions">
+        <button id="saveSettingsBtn" class="primary" type="button">Save Parish Settings</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Publish Audit Log Modal -->
   <dialog id="logsDialog" aria-labelledby="logsDialogTitle">
     <div class="modal-head">
@@ -441,9 +521,11 @@
     function showNotice(msg, isErr = false) {
       const targetsDlg = document.getElementById('targetsDialog');
       const eventDlg = document.getElementById('eventDialog');
+      const settingsDlg = document.getElementById('settingsDialog');
       const targets = [document.getElementById('globalNotice')];
       if (targetsDlg && targetsDlg.open) targets.push(document.getElementById('targetsDialogNotice'));
       if (eventDlg && eventDlg.open) targets.push(document.getElementById('eventDialogNotice'));
+      if (settingsDlg && settingsDlg.open) targets.push(document.getElementById('settingsDialogNotice'));
       for (const el of targets) {
         if (!el) continue;
         el.textContent = msg;
@@ -596,6 +678,7 @@
       document.getElementById('syncBadge').textContent = `Cached: ${state.context.sync_status.item_count || 0}`;
       document.getElementById('roleBadge').textContent = `Role: ${user.role || 'read'}`;
       document.getElementById('syncBtn').classList.toggle('hidden', !state.perms.has('write'));
+      document.getElementById('settingsBtn').classList.toggle('hidden', !state.perms.has('config'));
       document.getElementById('targetsBtn').classList.toggle('hidden', !state.perms.has('config'));
       await loadEvents();
     }
@@ -1004,6 +1087,57 @@
         await loadContextAndEvents();
       } catch (e) { showNotice(e.message, true); }
     };
+    function openSettingsModal() {
+      const s = (state.context && state.context.settings) || {};
+      const maps = s.maps || {};
+      document.getElementById('setSlugBadge').textContent = `Slug: ${s.id || tenantId} (read-only)`;
+      document.getElementById('setNameInput').value = s.name || '';
+      document.getElementById('setPublicUrlInput').value = s.public_url || '';
+      document.getElementById('setAuthModeInput').value = s.auth_mode || 'none';
+      document.getElementById('setBearerKeyInput').value = '';
+      document.getElementById('setBearerStatus').textContent = s.has_api_bearer_key ? 'Saved (hidden)' : 'Not set';
+      document.getElementById('setTunnusIssuerInput').value = s.tunnus_issuer || '';
+      document.getElementById('setTunnusAudienceInput').value = s.tunnus_audience || '';
+      document.getElementById('setMcpEnabledInput').checked = s.mcp_enabled !== false;
+      document.getElementById('setMapsEnabledInput').checked = !!maps.enabled;
+      document.getElementById('setMapsBaseUrlInput').value = maps.base_url || '';
+      document.getElementById('setMapsTokenInput').value = '';
+      document.getElementById('setMapsTokenStatus').textContent = maps.has_bearer_token ? 'Saved (hidden)' : 'Not set';
+      document.getElementById('setMapsTenantInput').value = maps.tenant || '';
+      document.getElementById('settingsDialog').showModal();
+    }
+
+    document.getElementById('saveSettingsBtn').onclick = async () => {
+      const body = {
+        name: document.getElementById('setNameInput').value.trim(),
+        public_url: document.getElementById('setPublicUrlInput').value.trim(),
+        auth_mode: document.getElementById('setAuthModeInput').value,
+        api_bearer_key: document.getElementById('setBearerKeyInput').value.trim() || null,
+        tunnus_issuer: document.getElementById('setTunnusIssuerInput').value.trim(),
+        tunnus_audience: document.getElementById('setTunnusAudienceInput').value.trim(),
+        mcp_enabled: document.getElementById('setMcpEnabledInput').checked,
+        maps: {
+          enabled: document.getElementById('setMapsEnabledInput').checked,
+          base_url: document.getElementById('setMapsBaseUrlInput').value.trim(),
+          bearer_token: document.getElementById('setMapsTokenInput').value.trim(),
+          tenant: document.getElementById('setMapsTenantInput').value.trim() || null,
+        },
+      };
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        document.getElementById('setBearerKeyInput').value = '';
+        document.getElementById('setMapsTokenInput').value = '';
+        await loadContextAndEvents();
+        openSettingsModal();
+        showNotice('Saved parish settings.');
+      } catch (e) { showNotice(e.message, true); }
+    };
+
+    document.getElementById('settingsBtn').onclick = openSettingsModal;
     document.getElementById('targetsBtn').onclick = openTargetsModal;
     document.getElementById('applyFiltersBtn').onclick = () => { state.page = 1; loadEvents(); };
     document.getElementById('prevPageBtn').onclick = () => { if (state.page > 1) { state.page--; loadEvents(); } };

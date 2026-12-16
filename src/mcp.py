@@ -61,8 +61,10 @@ async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
     - Legacy ADMIN_TOKEN -> superuser
     - Tunnus JWT (requires 'mcp' or 'openid' scope, or valid issuer) -> checks anonymous vs staff vs superuser (katrina-superuser -> admin)
     """
-    legacy_token = os.getenv("ADMIN_TOKEN", "").strip()
-    if legacy_token and hmac.compare_digest(token, legacy_token):
+    legacy_tokens = [
+        t for t in (os.getenv("ADMIN_TOKEN", "").strip(), os.getenv("ADMIN_BEARER_TOKEN", "").strip()) if t
+    ]
+    if any(hmac.compare_digest(token, lt) for lt in legacy_tokens):
         return {
             "authenticated": True,
             "is_anonymous": False,
