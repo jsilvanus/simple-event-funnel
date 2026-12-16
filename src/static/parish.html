@@ -160,6 +160,16 @@
       max-height: 260px;
     }
     .img-preview { max-width: 180px; max-height: 120px; border-radius: 6px; border: 1px solid var(--border); margin-top: 0.4rem; display: block; }
+    dialog#eventDialog { max-width: 1120px; }
+    .event-split { display: grid; grid-template-columns: 1fr 1.35fr; gap: 1rem; align-items: start; }
+    .mobile-pane-switcher { display: none; gap: 0.5rem; margin-bottom: 0.85rem; }
+    .mobile-pane-switcher button.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    @media (max-width: 767px) {
+      .mobile-pane-switcher { display: flex; }
+      .event-split { grid-template-columns: 1fr; }
+      .event-split[data-mobile-pane="source"] .target-pane { display: none; }
+      .event-split[data-mobile-pane="target"] .source-pane { display: none; }
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -265,17 +275,29 @@
     </div>
     <div class="modal-body">
       <div id="eventDialogNotice" class="status-msg hidden" role="status"></div>
-      <div class="card" style="background:#fafbfc;">
-        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
-          <strong id="evSrcTitle"></strong>
-          <span id="evSrcTime" class="badge"></span>
-        </div>
-        <div class="muted" id="evSrcVenue" style="margin-top:0.25rem;"></div>
-        <p id="evSrcDesc" style="margin:0.5rem 0 0;font-size:0.9rem;"></p>
+      <div class="mobile-pane-switcher" role="tablist" aria-label="Switch event view">
+        <button id="mobPaneSourceBtn" type="button" class="active" onclick="setMobilePane('source')">Source Event</button>
+        <button id="mobPaneTargetBtn" type="button" onclick="setMobilePane('target')">Target Editor</button>
       </div>
-
-      <div id="targetTabs" class="tabs" role="tablist"></div>
-      <div id="targetEditorPane"></div>
+      <div id="eventSplitLayout" class="event-split" data-mobile-pane="source">
+        <div class="source-pane card" style="background:#fafbfc;margin-bottom:0;">
+          <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;align-items:center;">
+            <strong id="evSrcTitle"></strong>
+            <span id="evSrcTime" class="badge"></span>
+          </div>
+          <div class="muted" id="evSrcVenue" style="margin-top:0.25rem;"></div>
+          <div class="muted" id="evSrcCats" style="margin-top:0.25rem;"></div>
+          <div id="evSrcLinkWrap" style="margin-top:0.25rem;"></div>
+          <p id="evSrcDesc" style="margin:0.6rem 0 0;font-size:0.9rem;white-space:pre-line;"></p>
+          <div style="margin-top:0.85rem;">
+            <button id="copyAllFromSourceBtn" type="button" onclick="copyAllFromEvent()">Copy all data to target &rarr;</button>
+          </div>
+        </div>
+        <div class="target-pane">
+          <div id="targetTabs" class="tabs" role="tablist"></div>
+          <div id="targetEditorPane"></div>
+        </div>
+      </div>
     </div>
     <div class="modal-foot">
       <div id="publishTargetsChecks" class="actions"></div>
@@ -632,7 +654,10 @@
       document.getElementById('evSrcTitle').textContent = ev.title;
       document.getElementById('evSrcTime').textContent = `${ev.date_display} ${ev.time_display}`;
       document.getElementById('evSrcVenue').textContent = [ev.venue, ev.venue_address].filter(Boolean).join(' — ');
+      document.getElementById('evSrcCats').textContent = (ev.categories && ev.categories.length) ? `Categories: ${ev.categories.join(', ')}` : '';
+      document.getElementById('evSrcLinkWrap').innerHTML = ev.link_url ? `<a href="${escapeHtml(ev.link_url)}" target="_blank" rel="noopener">${escapeHtml(ev.link_url)}</a>` : '';
       document.getElementById('evSrcDesc').textContent = ev.description_clean || '(No description)';
+      setMobilePane('source');
 
       const targets = (state.context && state.context.targets) || [];
       if (!targets.length) {
@@ -652,6 +677,32 @@
       document.getElementById('publishDraftBtn').classList.toggle('hidden', !canWrite);
       document.getElementById('publishLiveBtn').classList.toggle('hidden', !canWrite || allDraftOnly);
       document.getElementById('eventDialog').showModal();
+    }
+
+    function setMobilePane(pane) {
+      const split = document.getElementById('eventSplitLayout');
+      if (split) split.setAttribute('data-mobile-pane', pane);
+      const sBtn = document.getElementById('mobPaneSourceBtn');
+      const tBtn = document.getElementById('mobPaneTargetBtn');
+      if (sBtn) sBtn.classList.toggle('active', pane === 'source');
+      if (tBtn) tBtn.classList.toggle('active', pane === 'target');
+    }
+
+    function copyAllFromEvent() {
+      if (!state.currentEventDetail) return;
+      const ev = state.currentEventDetail.event;
+      const titleEl = document.getElementById('ovTitle');
+      if (!titleEl) return showNotice('Select or configure a target first.', true);
+      titleEl.value = ev.title || '';
+      document.getElementById('ovVenue').value = [ev.venue, ev.venue_address].filter(Boolean).join(', ') || '';
+      document.getElementById('ovShortDesc').value = (ev.slide_snippets && ev.slide_snippets.short_body) || (ev.description_clean || '').slice(0, 200);
+      document.getElementById('ovLink').value = ev.link_url || '';
+      document.getElementById('ovCats').value = (ev.categories || []).join(', ');
+      document.getElementById('ovDesc').value = ev.description_raw_html || (ev.description_clean ? `<p>${ev.description_clean}</p>` : '');
+      const altEl = document.getElementById('ovImgAlt');
+      if (altEl && !altEl.value) altEl.value = ev.title || '';
+      setMobilePane('target');
+      showNotice('Copied all event data into target fields. Edit as needed and click Save.');
     }
 
     function renderTargetTabs(targets) {
@@ -685,20 +736,20 @@
             </select>
           </div>
           <div>
-            <label for="ovTitle">Title Override</label>
-            <input id="ovTitle" value="${escapeHtml(ov.title_override || '')}" placeholder="${escapeHtml(ev.title)}">
+            <label for="ovTitle">Title</label>
+            <input id="ovTitle" value="${escapeHtml(ov.title_override || '')}" placeholder="Event title">
           </div>
           <div>
-            <label for="ovVenue">Venue Override</label>
-            <input id="ovVenue" value="${escapeHtml(ov.venue_override || '')}" placeholder="${escapeHtml(ev.venue)}">
+            <label for="ovVenue">Venue / Address</label>
+            <input id="ovVenue" value="${escapeHtml(ov.venue_override || '')}" placeholder="Event venue">
           </div>
           <div>
-            <label for="ovShortDesc">Short Description Override</label>
-            <input id="ovShortDesc" value="${escapeHtml(ov.short_description_override || '')}" placeholder="Optional short summary">
+            <label for="ovShortDesc">Short Description</label>
+            <input id="ovShortDesc" value="${escapeHtml(ov.short_description_override || '')}" placeholder="Short summary (max 200 chars)">
           </div>
           <div>
-            <label for="ovLink">Link URL Override</label>
-            <input id="ovLink" value="${escapeHtml(ov.link_url_override || '')}" placeholder="${escapeHtml(ev.link_url || '')}">
+            <label for="ovLink">Link URL</label>
+            <input id="ovLink" value="${escapeHtml(ov.link_url_override || '')}" placeholder="https://...">
           </div>
           <div>
             <label for="ovCats">Target Categories (comma-separated)</label>
@@ -710,8 +761,8 @@
           </div>
         </div>
         <div style="margin-top:0.75rem;">
-          <label for="ovDesc">Description Override (HTML)</label>
-          <textarea id="ovDesc" placeholder="Leave blank to use source description">${escapeHtml(ov.description_override || '')}</textarea>
+          <label for="ovDesc">Description (HTML)</label>
+          <textarea id="ovDesc" placeholder="Event description">${escapeHtml(ov.description_override || '')}</textarea>
         </div>
         <div class="grid-2" style="margin-top:0.75rem;">
           <div>
@@ -728,8 +779,9 @@
           </div>
         </div>
         <div class="actions" style="margin-top:0.9rem;">
-          <button id="saveOverrideBtn" class="primary" type="button">Save Override</button>
-          <button id="resetOverrideBtn" class="danger" type="button">Reset Override</button>
+          <button id="copyFromEventBtn" type="button" onclick="copyAllFromEvent()">Copy all from event</button>
+          <button id="saveOverrideBtn" class="primary" type="button">Save Target Data</button>
+          <button id="resetOverrideBtn" class="danger" type="button">Clear Fields</button>
           <button id="previewPayloadBtn" type="button">Preview Target JSON</button>
         </div>
         <pre id="payloadPreviewBox" class="json-preview hidden" style="margin-top:0.75rem;"></pre>
