@@ -500,19 +500,32 @@
     }
 
     async function startOidcLogin(oidc) {
-      const verifier = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      const verifierBytes = new Uint8Array(32);
+      crypto.getRandomValues(verifierBytes);
+      const b64u = (bytes) => {
+        let s = '';
+        for (const b of bytes) s += String.fromCharCode(b);
+        return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      };
+      const verifier = b64u(verifierBytes);
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-      const challenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const challenge = b64u(new Uint8Array(digest));
+      const stateBytes = new Uint8Array(16);
+      crypto.getRandomValues(stateBytes);
+      const stateVal = b64u(stateBytes);
+
       sessionStorage.setItem('sieve_pkce_verifier', verifier);
-      sessionStorage.setItem('sieve_oidc_issuer', oidc.issuer);
-      sessionStorage.setItem('sieve_oidc_client', oidc.client_id);
+      sessionStorage.setItem('sieve_pkce_state', stateVal);
+      sessionStorage.setItem('sieve_post_login_next', window.location.pathname);
+
       const disc = await fetch(`${oidc.issuer}/.well-known/openid-configuration`).then(r => r.json());
-      const redirectUri = window.location.origin + window.location.pathname;
+      const redirectUri = `${window.location.origin}${basePath}/`;
       const url = new URL(disc.authorization_endpoint);
       url.searchParams.set('response_type', 'code');
       url.searchParams.set('client_id', oidc.client_id);
       url.searchParams.set('redirect_uri', redirectUri);
       url.searchParams.set('scope', oidc.scopes || 'openid profile email groups');
+      url.searchParams.set('state', stateVal);
       url.searchParams.set('code_challenge', challenge);
       url.searchParams.set('code_challenge_method', 'S256');
       window.location.href = url.toString();

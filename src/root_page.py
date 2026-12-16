@@ -29,8 +29,17 @@ ROOT_PAGE_TEMPLATE = """<!DOCTYPE html>
   <p>Multi-tenant event funnel for Katrina and Kirkon tapahtumat.</p>
 
   <section id="sso-section" hidden>
-    <p>Kirjaudu seurakunnan Tunnus-tunnuksilla hallintanäkymään.</p>
+    <p>Kirjaudu seurakunnan Tunnus-tunnuksilla.</p>
     <p><button type="button" id="sso-login-btn">Kirjaudu Tunnuksella</button></p>
+  </section>
+
+  <section id="signed-in-section" hidden>
+    <p>Olet kirjautunut sisään Tunnuksella. Valitse näkymä:</p>
+    <p style="display:flex;gap:0.75rem;flex-wrap:wrap;align-items:center;">
+      <button type="button" id="enter-parish-btn">Seurakuntanäkymä (Parish Dashboard)</button>
+      <button type="button" id="enter-admin-btn">Hallintanäkymä (Admin Dashboard)</button>
+      <button type="button" id="sso-logout-btn" style="background:#59636e;">Kirjaudu ulos</button>
+    </p>
   </section>
 
   <section id="sso-disabled" hidden>
@@ -64,6 +73,19 @@ ROOT_PAGE_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("link-docs").href = path("/docs");
     document.getElementById("link-health").href = path("/health");
     document.getElementById("link-tenants").href = path("/api/v1/tenants");
+
+    document.getElementById("enter-parish-btn").addEventListener("click", () => {
+      window.location.assign(path("/parish"));
+    });
+    document.getElementById("enter-admin-btn").addEventListener("click", () => {
+      window.location.assign(path("/admin"));
+    });
+    document.getElementById("sso-logout-btn").addEventListener("click", () => {
+      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem("sieve_parish_token");
+      document.getElementById("signed-in-section").hidden = true;
+      document.getElementById("sso-section").hidden = false;
+    });
 
     const errorEl = document.getElementById("root-error");
     const btn = document.getElementById("sso-login-btn");
@@ -142,7 +164,13 @@ ROOT_PAGE_TEMPLATE = """<!DOCTYPE html>
             document.getElementById("sso-section").hidden = false;
             return;
           }
-          window.location.replace(path("/admin"));
+          const nextPath = sessionStorage.getItem("sieve_post_login_next");
+          sessionStorage.removeItem("sieve_post_login_next");
+          if (nextPath && nextPath.startsWith("/")) {
+            window.location.replace(nextPath);
+            return;
+          }
+          document.getElementById("signed-in-section").hidden = false;
         } catch (e) {
           showError(`Kirjautuminen epäonnistui: ${e.message}`);
           document.getElementById("sso-section").hidden = false;
@@ -150,7 +178,7 @@ ROOT_PAGE_TEMPLATE = """<!DOCTYPE html>
         return;
       }
       if (sessionStorage.getItem(TOKEN_KEY)) {
-        window.location.replace(path("/admin"));
+        document.getElementById("signed-in-section").hidden = false;
         return;
       }
       document.getElementById("sso-section").hidden = false;
