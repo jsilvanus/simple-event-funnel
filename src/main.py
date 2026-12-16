@@ -218,11 +218,23 @@ async def build_discovery_registration_payload() -> Dict[str, Any]:
         (default_t.public_url if default_t and default_t.public_url else None)
         or os.getenv("PUBLIC_URL", os.getenv("BASE_URL", "https://events.riihimaenseurakunta.fi"))
     ).strip().rstrip("/")
+    ui_url = os.getenv("DISCOVERY_UI_URL", endpoint_url).strip() or None
+    mcp_url = os.getenv("DISCOVERY_MCP_URL", f"{endpoint_url}/mcp").strip() or None
+    openapi_url = os.getenv("DISCOVERY_OPENAPI_URL", f"{endpoint_url}/openapi.json").strip() or None
     return {
         "name": "SiEvE",
         "type": "events",
         "venue": "parish-wide",
         "endpoint_url": endpoint_url,
+        "ui_url": ui_url,
+        "mcp_url": mcp_url,
+        "openapi_url": openapi_url,
+        "endpoints": {
+            "health": f"{endpoint_url}/health",
+            "docs": f"{endpoint_url}/docs",
+            "admin": f"{endpoint_url}/admin",
+            "parish": f"{endpoint_url}/parish",
+        },
         "auth": {
             "type": "oidc",
             "audience": os.getenv("TUNNUS_AUDIENCE", "simple-event-funnel"),

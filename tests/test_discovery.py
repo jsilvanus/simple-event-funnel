@@ -63,6 +63,10 @@ def test_discovery_register_heartbeat_deregister(monkeypatch):
         await db_manager.ensure_default_tenant()
         payload = await build_discovery_registration_payload()
         assert payload["type"] == "events"
+        assert payload["ui_url"] == payload["endpoint_url"]
+        assert payload["mcp_url"] == f"{payload['endpoint_url']}/mcp"
+        assert payload["openapi_url"] == f"{payload['endpoint_url']}/openapi.json"
+        assert payload["endpoints"]["health"] == f"{payload['endpoint_url']}/health"
         assert "canva_connector" in payload["capabilities"]
         assert "/api/v1/canva/table/upcoming" in payload["metadata"]["canva_connector"]["table_endpoints"]
 
