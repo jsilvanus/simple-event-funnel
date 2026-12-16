@@ -264,6 +264,7 @@
       <button type="button" onclick="document.getElementById('eventDialog').close()">Close</button>
     </div>
     <div class="modal-body">
+      <div id="eventDialogNotice" class="status-msg hidden" role="status"></div>
       <div class="card" style="background:#fafbfc;">
         <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
           <strong id="evSrcTitle"></strong>
@@ -288,37 +289,37 @@
   <!-- Targets & Write-Only Credentials Modal -->
   <dialog id="targetsDialog" aria-labelledby="targetsDialogTitle">
     <div class="modal-head">
-      <h2 id="targetsDialogTitle">Publishing Targets &amp; Parish Tokens</h2>
+      <h2 id="targetsDialogTitle">Event Sources &amp; Publishing Targets</h2>
       <button type="button" onclick="document.getElementById('targetsDialog').close()">Close</button>
     </div>
     <div class="modal-body">
+      <div id="targetsDialogNotice" class="status-msg hidden" role="status"></div>
       <section class="card">
-        <h3 style="margin-top:0;">Parish Source Tokens &amp; Credentials (Write-Only)</h3>
-        <p class="muted">Existing secrets are never displayed. Enter a value only to add or replace it.</p>
+        <h3 style="margin-top:0;">Event Sources</h3>
         <div class="grid-2">
-          <div>
-            <label for="srcTunnusInput">Katrina ?tunnus= Token <span id="srcTunnusStatus" class="badge"></span></label>
-            <input id="srcTunnusInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          <div class="card" style="margin-bottom:0;background:#fafbfc;">
+            <label style="display:inline-flex;align-items:center;gap:0.4rem;margin-bottom:0.5rem;color:var(--text);">
+              <input id="srcKatEnabled" type="checkbox" style="width:auto;">
+              <strong>Katrina</strong>
+            </label>
+            <label for="srcKatParishId">Parish ID</label>
+            <input id="srcKatParishId" placeholder="e.g. riihimaki">
+            <label for="srcKatUrl" style="margin-top:0.5rem;">URL</label>
+            <input id="srcKatUrl" placeholder="https://www.katrina.fi/data/srk/riihimaki/lehteen">
           </div>
-          <div>
-            <label for="srcBearerInput">Consumer API Bearer Key <span id="srcBearerStatus" class="badge"></span></label>
-            <input id="srcBearerInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
-          </div>
-          <div>
-            <label for="srcUpstreamBearerInput">Upstream Source Bearer Token <span id="srcUpstreamBearerStatus" class="badge"></span></label>
-            <input id="srcUpstreamBearerInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
-          </div>
-          <div>
-            <label for="srcEmailInput">Upstream Login Email</label>
-            <input id="srcEmailInput" type="email" placeholder="viestinta@evl.fi">
-          </div>
-          <div>
-            <label for="srcPasswordInput">Upstream Login Password <span id="srcPasswordStatus" class="badge"></span></label>
-            <input id="srcPasswordInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          <div class="card" style="margin-bottom:0;background:#fafbfc;">
+            <label style="display:inline-flex;align-items:center;gap:0.4rem;margin-bottom:0.5rem;color:var(--text);">
+              <input id="srcKtEnabled" type="checkbox" style="width:auto;">
+              <strong>Kirkon tapahtumat</strong>
+            </label>
+            <label for="srcKtUrl">URL</label>
+            <input id="srcKtUrl" placeholder="https://kirkontapahtumat.fi/api/v2/sieve">
+            <label for="srcKtToken" style="margin-top:0.5rem;">Token (write-only) <span id="srcKtTokenStatus" class="badge"></span></label>
+            <input id="srcKtToken" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
           </div>
         </div>
         <div style="margin-top:0.75rem;">
-          <button id="saveSourceCredsBtn" class="primary" type="button">Save Source Credentials</button>
+          <button id="saveSourcesBtn" class="primary" type="button">Save Event Sources</button>
         </div>
       </section>
 
@@ -416,11 +417,22 @@
     };
 
     function showNotice(msg, isErr = false) {
-      const el = document.getElementById('globalNotice');
-      el.textContent = msg;
-      el.className = 'status-msg ' + (isErr ? 'err' : 'ok');
-      el.classList.remove('hidden');
-      setTimeout(() => el.classList.add('hidden'), 6000);
+      const targetsDlg = document.getElementById('targetsDialog');
+      const eventDlg = document.getElementById('eventDialog');
+      const targets = [document.getElementById('globalNotice')];
+      if (targetsDlg && targetsDlg.open) targets.push(document.getElementById('targetsDialogNotice'));
+      if (eventDlg && eventDlg.open) targets.push(document.getElementById('eventDialogNotice'));
+      for (const el of targets) {
+        if (!el) continue;
+        el.textContent = msg;
+        el.className = 'status-msg ' + (isErr ? 'err' : 'ok');
+        el.classList.remove('hidden');
+      }
+      setTimeout(() => {
+        for (const el of targets) {
+          if (el) el.classList.add('hidden');
+        }
+      }, 7000);
     }
 
     async function apiFetch(path, opts = {}) {
@@ -803,12 +815,16 @@
     }
 
     function openTargetsModal() {
-      const t = state.context.tenant;
-      document.getElementById('srcTunnusStatus').textContent = t.has_tunnus ? 'Configured' : 'Not set';
-      document.getElementById('srcBearerStatus').textContent = t.has_api_bearer_key ? 'Configured' : 'Not set';
-      document.getElementById('srcUpstreamBearerStatus').textContent = t.has_source_bearer_token ? 'Configured' : 'Not set';
-      document.getElementById('srcPasswordStatus').textContent = t.has_source_password ? 'Configured' : 'Not set';
-      document.getElementById('srcEmailInput').value = t.source_email || '';
+      const sc = (state.context && state.context.sources_config) || {};
+      const kat = sc.katrina || {};
+      const kt = sc.kirkon_tapahtumat || {};
+      document.getElementById('srcKatEnabled').checked = !!kat.enabled;
+      document.getElementById('srcKatParishId').value = kat.parish_id || '';
+      document.getElementById('srcKatUrl').value = kat.base_url || '';
+      document.getElementById('srcKtEnabled').checked = !!kt.enabled;
+      document.getElementById('srcKtUrl').value = kt.base_url || '';
+      document.getElementById('srcKtToken').value = '';
+      document.getElementById('srcKtTokenStatus').textContent = kt.has_token ? 'Token saved (hidden)' : 'Not set';
 
       const targets = state.context.targets || [];
       document.getElementById('targetsList').innerHTML = targets.length
@@ -843,27 +859,29 @@
       } catch (e) { showNotice(e.message, true); }
     }
 
-    document.getElementById('saveSourceCredsBtn').onclick = async () => {
+    document.getElementById('saveSourcesBtn').onclick = async () => {
       const body = {
-        tunnus: document.getElementById('srcTunnusInput').value || null,
-        api_bearer_key: document.getElementById('srcBearerInput').value || null,
-        bearer_token: document.getElementById('srcUpstreamBearerInput').value || null,
-        email: document.getElementById('srcEmailInput').value.trim(),
-        password: document.getElementById('srcPasswordInput').value || null,
+        katrina: {
+          enabled: document.getElementById('srcKatEnabled').checked,
+          parish_id: document.getElementById('srcKatParishId').value.trim() || null,
+          base_url: document.getElementById('srcKatUrl').value.trim(),
+        },
+        kirkon_tapahtumat: {
+          enabled: document.getElementById('srcKtEnabled').checked,
+          base_url: document.getElementById('srcKtUrl').value.trim(),
+          token: document.getElementById('srcKtToken').value.trim() || null,
+        },
       };
       try {
-        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/source-credentials`, {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/sources`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        document.getElementById('srcTunnusInput').value = '';
-        document.getElementById('srcBearerInput').value = '';
-        document.getElementById('srcUpstreamBearerInput').value = '';
-        document.getElementById('srcPasswordInput').value = '';
+        document.getElementById('srcKtToken').value = '';
         await loadContextAndEvents();
         openTargetsModal();
-        showNotice('Source credentials updated.');
+        showNotice('Saved event source settings.');
       } catch (e) { showNotice(e.message, true); }
     };
 

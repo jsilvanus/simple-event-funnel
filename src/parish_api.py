@@ -17,15 +17,18 @@ from .models import (
     EventTargetOverrideRequest,
     MediaAsset,
     ParishSourceCredentialsUpdate,
+    ParishSourcesUpdateRequest,
     PublishLogEntry,
     PublishRequest,
     PublishTargetConfig,
     PublishTargetCreateRequest,
     PublishTargetUpdateRequest,
     PublishTargetView,
+    SourceConfig,
     SyncResult,
     TenantConfig,
 )
+from .sources import configured_sources, effective_sources, storage_key
 from .targets import create_target_adapter
 
 logger = logging.getLogger("simple-event-funnel.parish")
@@ -76,14 +79,64 @@ def _to_target_view(t: PublishTargetConfig) -> PublishTargetView:
     )
 
 
+def _source_as_tenant(tenant: TenantConfig, src: SourceConfig) -> TenantConfig:
+    return tenant.model_copy(
+        update={
+            "source_type": src.type,
+            "base_url": src.base_url,
+            "srktunnus": src.srktunnus,
+            "srknimi": src.srknimi,
+            "tunnus": src.tunnus,
+            "paaryhma": src.paaryhma,
+            "events_endpoint": src.events_endpoint,
+            "groups_endpoint": src.groups_endpoint,
+            "mock_mode": src.mock_mode,
+            "source_config": dict(src.source_config or {}),
+        }
+    )
+
+
+def _build_parish_sources_view(tenant: TenantConfig) -> Dict[str, Any]:
+    sources = configured_sources(tenant)
+    kat = next((s for s in sources if s.type == "katrina"), None)
+    kt = next((s for s in sources if s.type == "kirkon-tapahtumat"), None)
+    return {
+        "katrina": {
+            "enabled": bool(kat.enabled) if kat else False,
+            "parish_id": (kat.srknimi or kat.srktunnus or "") if kat else "",
+            "base_url": (kat.base_url or "") if kat else "",
+        },
+        "kirkon_tapahtumat": {
+            "enabled": bool(kt.enabled) if kt else False,
+            "base_url": (kt.base_url or "") if kt else "",
+            "has_token": bool((kt.source_config or {}).get("bearer_token")) if kt else False,
+        },
+    }
+
+
 async def _load_events_for_tenant(tenant: TenantConfig) -> List[EventDetail]:
-    events = await db_manager.get_all_events(tenant_id=tenant.id)
-    if events:
-        return events
-    adapter = create_adapter(tenant)
-    normalized, raw_items = await adapter.fetch_events()
-    await db_manager.save_events(normalized, raw_items, tenant_id=tenant.id)
-    return normalized
+    sources = effective_sources(tenant)
+    if not sources:
+        return []
+    all_events: List[EventDetail] = []
+    seen_ids = set()
+    for src in sources:
+        skey = storage_key(tenant, src)
+        events = await db_manager.get_all_events(tenant_id=skey)
+        if not events:
+            try:
+                adapter = create_adapter(_source_as_tenant(tenant, src))
+                events, raw_items = await adapter.fetch_events()
+                await db_manager.save_events(events, raw_items, tenant_id=skey)
+            except Exception as exc:
+                logger.warning("Failed loading source=%s for tenant=%s: %s", src.id, tenant.id, exc)
+                events = []
+        for ev in events:
+            if ev.id not in seen_ids:
+                seen_ids.add(ev.id)
+                all_events.append(ev)
+    all_events.sort(key=lambda x: x.start_time)
+    return all_events
 
 
 @router.get("/api/v1/parish/{tenant_id}/auth/status")
@@ -148,10 +201,73 @@ async def parish_context(ctx: Dict[str, Any] = Depends(require_parish_read)):
             "has_source_password": bool(src_cfg.get("password")),
             "source_email": src_cfg.get("email") or None,
         },
+        "sources_config": _build_parish_sources_view(tenant),
         "targets": [_to_target_view(t) for t in targets],
         "sync_status": sync_status,
         "user": ctx["auth"].get("user"),
     }
+
+
+@router.put("/api/v1/parish/{tenant_id}/sources")
+async def update_parish_sources(
+    payload: ParishSourcesUpdateRequest,
+    ctx: Dict[str, Any] = Depends(require_parish_config),
+):
+    """Toggle Katrina and Kirkon tapahtumat sources separately and update their non-secret/write-only settings."""
+    tenant: TenantConfig = ctx["tenant"]
+    sources = list(configured_sources(tenant))
+
+    if payload.katrina is not None:
+        kat = next((s for s in sources if s.type == "katrina"), None)
+        if kat is None:
+            kat = SourceConfig(
+                id="katrina",
+                type="katrina",
+                enabled=payload.katrina.enabled,
+                base_url=payload.katrina.base_url.strip().rstrip("/"),
+                srknimi=(payload.katrina.parish_id or "").strip() or None,
+            )
+            sources.append(kat)
+        else:
+            idx = sources.index(kat)
+            sources[idx] = kat.model_copy(
+                update={
+                    "enabled": payload.katrina.enabled,
+                    "base_url": payload.katrina.base_url.strip().rstrip("/"),
+                    "srknimi": (payload.katrina.parish_id or "").strip() or None,
+                }
+            )
+
+    if payload.kirkon_tapahtumat is not None:
+        kt = next((s for s in sources if s.type == "kirkon-tapahtumat"), None)
+        if kt is None:
+            sc: Dict[str, Any] = {}
+            if payload.kirkon_tapahtumat.token and payload.kirkon_tapahtumat.token.strip():
+                sc["bearer_token"] = payload.kirkon_tapahtumat.token.strip()
+            kt = SourceConfig(
+                id="kt",
+                type="kirkon-tapahtumat",
+                enabled=payload.kirkon_tapahtumat.enabled,
+                base_url=payload.kirkon_tapahtumat.base_url.strip().rstrip("/"),
+                events_endpoint="",
+                source_config=sc,
+            )
+            sources.append(kt)
+        else:
+            idx = sources.index(kt)
+            sc = dict(kt.source_config or {})
+            if payload.kirkon_tapahtumat.token and payload.kirkon_tapahtumat.token.strip():
+                sc["bearer_token"] = payload.kirkon_tapahtumat.token.strip()
+            sources[idx] = kt.model_copy(
+                update={
+                    "enabled": payload.kirkon_tapahtumat.enabled,
+                    "base_url": payload.kirkon_tapahtumat.base_url.strip().rstrip("/"),
+                    "source_config": sc,
+                }
+            )
+
+    saved = await db_manager.upsert_tenant(tenant.model_copy(update={"sources": sources}))
+    return {"ok": True, "tenant_id": saved.id, "sources_config": _build_parish_sources_view(saved)}
 
 
 @router.put("/api/v1/parish/{tenant_id}/source-credentials")
@@ -195,12 +311,15 @@ async def update_parish_source_credentials(
 @router.post("/api/v1/parish/{tenant_id}/sync", response_model=SyncResult)
 async def parish_sync_events(ctx: Dict[str, Any] = Depends(require_parish_write)):
     tenant: TenantConfig = ctx["tenant"]
-    adapter = create_adapter(tenant)
-    normalized, raw_items = await adapter.fetch_events()
-    await db_manager.save_events(normalized, raw_items, tenant_id=tenant.id)
+    total = 0
+    for src in effective_sources(tenant):
+        adapter = create_adapter(_source_as_tenant(tenant, src))
+        normalized, raw_items = await adapter.fetch_events()
+        await db_manager.save_events(normalized, raw_items, tenant_id=storage_key(tenant, src))
+        total += len(normalized)
     return SyncResult(
         status="success",
-        events_count=len(normalized),
+        events_count=total,
         synced_at=datetime.now(timezone.utc).isoformat(),
         backend="postgresql" if db_manager.is_connected else "in-memory",
         tenant_id=tenant.id,

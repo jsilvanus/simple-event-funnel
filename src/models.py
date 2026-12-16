@@ -502,6 +502,23 @@ class ParishSourceCredentialsUpdate(BaseModel):
     password: Optional[str] = Field(None, description="New upstream source password (leave null/empty to keep existing)")
 
 
+class ParishKatrinaSourceUpdate(BaseModel):
+    enabled: bool = True
+    parish_id: Optional[str] = Field(None, description="Katrina parish ID (srknimi)")
+    base_url: str = Field("", description="Katrina www-module base URL")
+
+
+class ParishKirkonSourceUpdate(BaseModel):
+    enabled: bool = True
+    base_url: str = Field("", description="Kirkon tapahtumat API URL")
+    token: Optional[str] = Field(None, description="Write-only bearer token (leave empty to keep existing)")
+
+
+class ParishSourcesUpdateRequest(BaseModel):
+    katrina: Optional[ParishKatrinaSourceUpdate] = None
+    kirkon_tapahtumat: Optional[ParishKirkonSourceUpdate] = None
+
+
 class PublishTargetConfig(BaseModel):
     id: str = Field(..., pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")
     tenant_id: str

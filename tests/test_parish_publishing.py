@@ -390,3 +390,57 @@ def test_enforce_draft_only_overrides_publish_mode_and_returns_link():
             assert res["external_url"].startswith("https://hame.menoinfo.fi/fi-FI/event/")
 
     asyncio.run(_run())
+
+
+def test_parish_toggle_katrina_and_kirkon_tapahtumat_separately():
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "srk-src",
+                    "name": "Source Toggle Parish",
+                    "source_type": "katrina",
+                    "base_url": "https://www.katrina.fi/data/srk/riihimaki/lehteen",
+                    "srknimi": "riihimaki",
+                    "mock_mode": "always",
+                },
+            )
+            upd = await client.put(
+                "/api/v1/parish/srk-src/sources",
+                json={
+                    "katrina": {
+                        "enabled": False,
+                        "parish_id": "riihimaki",
+                        "base_url": "https://www.katrina.fi/data/srk/riihimaki/lehteen",
+                    },
+                    "kirkon_tapahtumat": {
+                        "enabled": True,
+                        "base_url": "https://kirkontapahtumat.fi/api/v2/sieve",
+                        "token": "kt-secret-token-42",
+                    },
+                },
+            )
+            assert upd.status_code == 200
+            sc = upd.json()["sources_config"]
+            assert sc["katrina"]["enabled"] is False
+            assert sc["katrina"]["parish_id"] == "riihimaki"
+            assert sc["kirkon_tapahtumat"]["enabled"] is True
+            assert sc["kirkon_tapahtumat"]["has_token"] is True
+            assert "kt-secret-token-42" not in json.dumps(sc)
+
+            # Updating without token preserves existing token
+            upd2 = await client.put(
+                "/api/v1/parish/srk-src/sources",
+                json={
+                    "katrina": {"enabled": True, "parish_id": "hausjarvi", "base_url": "https://www.katrina.fi/data/srk/hausjarvi/lehteen"},
+                    "kirkon_tapahtumat": {"enabled": True, "base_url": "https://kirkontapahtumat.fi/api/v2/sieve"},
+                },
+            )
+            assert upd2.status_code == 200
+            assert upd2.json()["sources_config"]["kirkon_tapahtumat"]["has_token"] is True
+            stored = await db_manager.get_tenant("srk-src")
+            kt_src = next(s for s in stored.sources if s.type == "kirkon-tapahtumat")
+            assert kt_src.source_config["bearer_token"] == "kt-secret-token-42"
+
+    asyncio.run(_run())
