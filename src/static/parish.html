@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SiEvE — Parish Event Publishing</title>
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --card: #ffffff;
+      --text: #1f2328;
+      --muted: #59636e;
+      --border: #d0d7de;
+      --primary: #0b57d0;
+      --primary-hover: #0842a0;
+      --danger: #cf222e;
+      --success: #1a7f37;
+      --warning: #9a6700;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 0.9rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+    .brand h1 { font-size: 1.15rem; margin: 0; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      background: #eef2f6;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { background: #dafbe1; color: var(--success); border-color: #aceebb; }
+    .badge.warn { background: #fff8c5; color: var(--warning); border-color: #eac54f; }
+    .badge.err { background: #ffebe9; color: var(--danger); border-color: #ff8182; }
+    .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    button, .btn {
+      font: inherit;
+      font-size: 0.875rem;
+      font-weight: 600;
+      padding: 0.45rem 0.85rem;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover { background: #f3f4f6; }
+    button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    button.primary:hover { background: var(--primary-hover); }
+    button.danger { color: var(--danger); border-color: #f0b4b8; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    main { max-width: 1200px; margin: 1.25rem auto; padding: 0 1rem 3rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .filters {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 0.75rem;
+      align-items: end;
+    }
+    label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--muted); margin-bottom: 0.25rem; }
+    input, select, textarea {
+      width: 100%;
+      font: inherit;
+      font-size: 0.9rem;
+      padding: 0.45rem 0.6rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea { min-height: 85px; resize: vertical; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.65rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); }
+    tr:hover td { background: #f9fbfd; }
+    .pills { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      max-width: 920px;
+      width: calc(100% - 2rem);
+      padding: 0;
+      box-shadow: 0 16px 48px rgba(0,0,0,0.18);
+    }
+    dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+    .modal-head {
+      padding: 0.9rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    .modal-head h2 { margin: 0; font-size: 1.05rem; }
+    .modal-body { padding: 1.1rem 1.25rem; max-height: 75vh; overflow-y: auto; }
+    .modal-foot {
+      padding: 0.85rem 1.25rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      background: #fafbfc;
+    }
+    .tabs { display: flex; gap: 0.4rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; flex-wrap: wrap; }
+    .tab-btn {
+      border: 1px solid transparent;
+      border-bottom: none;
+      border-radius: 6px 6px 0 0;
+      padding: 0.45rem 0.85rem;
+      background: transparent;
+      color: var(--muted);
+    }
+    .tab-btn.active {
+      background: #fff;
+      color: var(--primary);
+      border-color: var(--border);
+      margin-bottom: -1px;
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.85rem; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .status-msg { padding: 0.65rem 0.9rem; border-radius: 7px; margin-bottom: 0.9rem; font-size: 0.9rem; }
+    .status-msg.ok { background: #dafbe1; color: var(--success); border: 1px solid #aceebb; }
+    .status-msg.err { background: #ffebe9; color: var(--danger); border: 1px solid #ff8182; }
+    pre.json-preview {
+      background: #0d1117;
+      color: #e6edf3;
+      padding: 0.85rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      max-height: 260px;
+    }
+    .img-preview { max-width: 180px; max-height: 120px; border-radius: 6px; border: 1px solid var(--border); margin-top: 0.4rem; display: block; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1 id="headerTitle">SiEvE — Parish Publishing</h1>
+      <span class="badge" id="sourceBadge">Loading...</span>
+      <span class="badge" id="syncBadge">Sync: —</span>
+      <span class="badge" id="roleBadge">Role: —</span>
+    </div>
+    <div class="actions">
+      <select id="tenantSelector" aria-label="Select parish" class="hidden" style="width:auto;"></select>
+      <button id="syncBtn" type="button">Sync Now</button>
+      <button id="targetsBtn" type="button">Targets &amp; Tokens</button>
+      <button id="logsBtn" type="button">Publish Log</button>
+      <button id="signOutBtn" type="button" class="hidden">Sign Out</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="globalNotice" class="status-msg hidden" role="status"></div>
+
+    <!-- Auth Gate -->
+    <section id="authGate" class="card hidden">
+      <h2>Parish Staff Sign-In</h2>
+      <p id="authHint" class="muted">Sign in to browse events and manage publishing targets for this parish.</p>
+      <div id="oidcSignInBox" class="hidden" style="margin-bottom:1rem;">
+        <button id="oidcLoginBtn" class="primary" type="button">Sign in with Tunnus OIDC</button>
+      </div>
+      <div id="bearerSignInBox" class="hidden">
+        <label for="bearerKeyInput">Parish Bearer Key</label>
+        <div style="display:flex;gap:0.5rem;max-width:420px;">
+          <input id="bearerKeyInput" type="password" autocomplete="off" placeholder="Enter parish key">
+          <button id="bearerLoginBtn" class="primary" type="button">Sign In</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main App -->
+    <div id="appShell" class="hidden">
+      <section class="card">
+        <div class="filters">
+          <div>
+            <label for="filterQ">Search</label>
+            <input id="filterQ" type="search" placeholder="Title, description, venue...">
+          </div>
+          <div>
+            <label for="filterStatus">Target Status</label>
+            <select id="filterStatus">
+              <option value="all">All</option>
+              <option value="unpublished">Unpublished</option>
+              <option value="draft">Has Draft</option>
+              <option value="published">Published</option>
+              <option value="failed">Has Errors</option>
+            </select>
+          </div>
+          <div>
+            <label for="filterStart">From Date</label>
+            <input id="filterStart" type="date">
+          </div>
+          <div>
+            <label for="filterEnd">To Date</label>
+            <input id="filterEnd" type="date">
+          </div>
+          <div>
+            <button id="applyFiltersBtn" class="primary" type="button">Filter</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Date &amp; Time</th>
+              <th>Event</th>
+              <th>Venue</th>
+              <th>Target Status</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="eventsTbody">
+            <tr><td colspan="5" class="muted">Loading events...</td></tr>
+          </tbody>
+        </table>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.85rem;">
+          <span id="paginationInfo" class="muted"></span>
+          <div class="actions">
+            <button id="prevPageBtn" type="button">Previous</button>
+            <button id="nextPageBtn" type="button">Next</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Event Detail & Multi-Target Publishing Modal -->
+  <dialog id="eventDialog" aria-labelledby="evDialogTitle">
+    <div class="modal-head">
+      <h2 id="evDialogTitle">Event Details</h2>
+      <button type="button" onclick="document.getElementById('eventDialog').close()">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="card" style="background:#fafbfc;">
+        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;">
+          <strong id="evSrcTitle"></strong>
+          <span id="evSrcTime" class="badge"></span>
+        </div>
+        <div class="muted" id="evSrcVenue" style="margin-top:0.25rem;"></div>
+        <p id="evSrcDesc" style="margin:0.5rem 0 0;font-size:0.9rem;"></p>
+      </div>
+
+      <div id="targetTabs" class="tabs" role="tablist"></div>
+      <div id="targetEditorPane"></div>
+    </div>
+    <div class="modal-foot">
+      <div id="publishTargetsChecks" class="actions"></div>
+      <div class="actions">
+        <button id="publishDraftBtn" type="button">Send as Draft</button>
+        <button id="publishLiveBtn" class="primary" type="button">Publish to Selected</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Targets & Write-Only Credentials Modal -->
+  <dialog id="targetsDialog" aria-labelledby="targetsDialogTitle">
+    <div class="modal-head">
+      <h2 id="targetsDialogTitle">Publishing Targets &amp; Parish Tokens</h2>
+      <button type="button" onclick="document.getElementById('targetsDialog').close()">Close</button>
+    </div>
+    <div class="modal-body">
+      <section class="card">
+        <h3 style="margin-top:0;">Parish Source Tokens &amp; Credentials (Write-Only)</h3>
+        <p class="muted">Existing secrets are never displayed. Enter a value only to add or replace it.</p>
+        <div class="grid-2">
+          <div>
+            <label for="srcTunnusInput">Katrina ?tunnus= Token <span id="srcTunnusStatus" class="badge"></span></label>
+            <input id="srcTunnusInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <div>
+            <label for="srcBearerInput">Consumer API Bearer Key <span id="srcBearerStatus" class="badge"></span></label>
+            <input id="srcBearerInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <div>
+            <label for="srcUpstreamBearerInput">Upstream Source Bearer Token <span id="srcUpstreamBearerStatus" class="badge"></span></label>
+            <input id="srcUpstreamBearerInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <div>
+            <label for="srcEmailInput">Upstream Login Email</label>
+            <input id="srcEmailInput" type="email" placeholder="viestinta@evl.fi">
+          </div>
+          <div>
+            <label for="srcPasswordInput">Upstream Login Password <span id="srcPasswordStatus" class="badge"></span></label>
+            <input id="srcPasswordInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+        </div>
+        <div style="margin-top:0.75rem;">
+          <button id="saveSourceCredsBtn" class="primary" type="button">Save Source Credentials</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3 style="margin-top:0;">Configured Publishing Targets</h3>
+        <div id="targetsList"></div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:1rem 0;">
+        <h4 id="targetFormHeading" style="margin-top:0;">Add / Update Publishing Target</h4>
+        <div class="grid-2">
+          <div>
+            <label for="tgtIdInput">Target ID (slug)</label>
+            <input id="tgtIdInput" placeholder="e.g. menoinfo">
+          </div>
+          <div>
+            <label for="tgtNameInput">Display Name</label>
+            <input id="tgtNameInput" placeholder="e.g. Menoinfo (Häme)">
+          </div>
+          <div>
+            <label for="tgtTypeInput">Target Type</label>
+            <select id="tgtTypeInput">
+              <option value="townbase">Townbase / Menoinfo</option>
+              <option value="linked-events">Linked Events</option>
+              <option value="webhook">Webhook</option>
+            </select>
+          </div>
+          <div>
+            <label for="tgtDefaultStateInput">Default Publish State</label>
+            <select id="tgtDefaultStateInput">
+              <option value="draft">Draft</option>
+              <option value="published">Published</option>
+            </select>
+          </div>
+          <div>
+            <label for="tgtBaseUrlInput">Target Base URL / Endpoint</label>
+            <input id="tgtBaseUrlInput" placeholder="https://hame.menoinfo.fi">
+          </div>
+          <div>
+            <label for="tgtEmailInput">Target Login Email (if Townbase)</label>
+            <input id="tgtEmailInput" type="email" placeholder="viestinta@evl.fi">
+          </div>
+          <div>
+            <label for="tgtPasswordInput">Target Password (write-only)</label>
+            <input id="tgtPasswordInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <div>
+            <label for="tgtApiKeyInput">Target API Key / Bearer Token (write-only)</label>
+            <input id="tgtApiKeyInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+        </div>
+        <div style="margin-top:0.75rem;" class="actions">
+          <button id="saveTargetBtn" class="primary" type="button">Save Target</button>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Publish Audit Log Modal -->
+  <dialog id="logsDialog" aria-labelledby="logsDialogTitle">
+    <div class="modal-head">
+      <h2 id="logsDialogTitle">Publish Audit Log</h2>
+      <button type="button" onclick="document.getElementById('logsDialog').close()">Close</button>
+    </div>
+    <div class="modal-body">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Event</th><th>Target</th><th>Action</th><th>Status</th><th>Details</th></tr>
+        </thead>
+        <tbody id="logsTbody"></tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <script>
+    const pathParts = window.location.pathname.replace(/\/+$/, '').split('/');
+    const parishIdx = pathParts.indexOf('parish');
+    const basePath = parishIdx > 0 ? pathParts.slice(0, parishIdx).join('/') : '';
+    let tenantId = (parishIdx >= 0 && pathParts[parishIdx + 1]) ? pathParts[parishIdx + 1] : null;
+
+    let state = {
+      token: sessionStorage.getItem('sieve_parish_token') || '',
+      bearerKey: sessionStorage.getItem('sieve_parish_bearer') || '',
+      context: null,
+      events: [],
+      page: 1,
+      total: 0,
+      hasNext: false,
+      currentEventDetail: null,
+      activeTargetId: null,
+    };
+
+    function showNotice(msg, isErr = false) {
+      const el = document.getElementById('globalNotice');
+      el.textContent = msg;
+      el.className = 'status-msg ' + (isErr ? 'err' : 'ok');
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 6000);
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+      if (state.bearerKey) headers['X-Tenant-Key'] = state.bearerKey;
+      const res = await fetch(basePath + path, Object.assign({}, opts, { headers }));
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(err.detail || res.statusText);
+      }
+      return res.json();
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function resolveInitialTenant() {
+      const tenants = await fetch(basePath + '/api/v1/tenants').then(r => r.json());
+      const sel = document.getElementById('tenantSelector');
+      if (tenants.length > 1) {
+        sel.innerHTML = tenants.map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`).join('');
+        sel.classList.remove('hidden');
+        sel.onchange = () => {
+          window.location.href = `${basePath}/parish/${encodeURIComponent(sel.value)}`;
+        };
+      }
+      if (!tenantId && tenants.length > 0) {
+        const def = tenants.find(t => t.is_default) || tenants[0];
+        tenantId = def.id;
+      }
+      if (tenantId) sel.value = tenantId;
+    }
+
+    async function checkAuthAndLoad() {
+      await resolveInitialTenant();
+      if (!tenantId) {
+        showNotice('No active parish tenant configured.', true);
+        return;
+      }
+
+      // Handle OIDC callback code if present
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get('code');
+      if (code) {
+        await handleOidcCallback(code);
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+
+      const authStatus = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/auth/status`);
+      document.getElementById('headerTitle').textContent = `${authStatus.tenant_name} — Publishing`;
+
+      if (authStatus.auth_required && !authStatus.authenticated) {
+        document.getElementById('authGate').classList.remove('hidden');
+        document.getElementById('appShell').classList.add('hidden');
+        if (authStatus.oidc && authStatus.oidc.enabled) {
+          document.getElementById('oidcSignInBox').classList.remove('hidden');
+          document.getElementById('oidcLoginBtn').onclick = () => startOidcLogin(authStatus.oidc);
+        }
+        if (authStatus.bearer_auth_enabled) {
+          document.getElementById('bearerSignInBox').classList.remove('hidden');
+          document.getElementById('bearerLoginBtn').onclick = () => {
+            state.bearerKey = document.getElementById('bearerKeyInput').value.trim();
+            sessionStorage.setItem('sieve_parish_bearer', state.bearerKey);
+            checkAuthAndLoad();
+          };
+        }
+        if (authStatus.error) showNotice(authStatus.error, true);
+        return;
+      }
+
+      document.getElementById('authGate').classList.add('hidden');
+      document.getElementById('appShell').classList.remove('hidden');
+      if (authStatus.auth_required) document.getElementById('signOutBtn').classList.remove('hidden');
+      await loadContextAndEvents();
+    }
+
+    async function startOidcLogin(oidc) {
+      const verifier = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+      const challenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      sessionStorage.setItem('sieve_pkce_verifier', verifier);
+      sessionStorage.setItem('sieve_oidc_issuer', oidc.issuer);
+      sessionStorage.setItem('sieve_oidc_client', oidc.client_id);
+      const disc = await fetch(`${oidc.issuer}/.well-known/openid-configuration`).then(r => r.json());
+      const redirectUri = window.location.origin + window.location.pathname;
+      const url = new URL(disc.authorization_endpoint);
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('client_id', oidc.client_id);
+      url.searchParams.set('redirect_uri', redirectUri);
+      url.searchParams.set('scope', oidc.scopes || 'openid profile email groups');
+      url.searchParams.set('code_challenge', challenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      window.location.href = url.toString();
+    }
+
+    async function handleOidcCallback(code) {
+      const verifier = sessionStorage.getItem('sieve_pkce_verifier');
+      const issuer = sessionStorage.getItem('sieve_oidc_issuer');
+      const clientId = sessionStorage.getItem('sieve_oidc_client');
+      if (!verifier || !issuer || !clientId) return;
+      const disc = await fetch(`${issuer}/.well-known/openid-configuration`).then(r => r.json());
+      const body = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: window.location.origin + window.location.pathname,
+        client_id: clientId,
+        code_verifier: verifier,
+      });
+      const tokRes = await fetch(disc.token_endpoint, { method: 'POST', body }).then(r => r.json());
+      const tok = tokRes.id_token || tokRes.access_token || '';
+      if (tok) {
+        state.token = tok;
+        sessionStorage.setItem('sieve_parish_token', tok);
+      }
+    }
+
+    async function loadContextAndEvents() {
+      state.context = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/context`);
+      const t = state.context.tenant;
+      const user = state.context.user || {};
+      const perms = Array.isArray(user.permissions) ? user.permissions : ['read', 'write', 'config', 'admin'];
+      state.perms = new Set(perms);
+      document.getElementById('sourceBadge').textContent = `Source: ${t.source_type}`;
+      document.getElementById('syncBadge').textContent = `Cached: ${state.context.sync_status.item_count || 0}`;
+      document.getElementById('roleBadge').textContent = `Role: ${user.role || 'read'}`;
+      document.getElementById('syncBtn').classList.toggle('hidden', !state.perms.has('write'));
+      document.getElementById('targetsBtn').classList.toggle('hidden', !state.perms.has('config'));
+      await loadEvents();
+    }
+
+    async function loadEvents() {
+      const q = document.getElementById('filterQ').value.trim();
+      const targetStatus = document.getElementById('filterStatus').value;
+      const startDate = document.getElementById('filterStart').value;
+      const endDate = document.getElementById('filterEnd').value;
+      const qs = new URLSearchParams({ page: String(state.page), limit: '25', target_status: targetStatus });
+      if (q) qs.set('q', q);
+      if (startDate) qs.set('start_date', startDate);
+      if (endDate) qs.set('end_date', endDate);
+      const data = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events?${qs.toString()}`);
+      state.events = data.items || [];
+      state.total = data.total || 0;
+      state.hasNext = !!data.has_next;
+      renderEventsTable();
+    }
+
+    function renderEventsTable() {
+      const tbody = document.getElementById('eventsTbody');
+      if (!state.events.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">No events match the current filters.</td></tr>';
+      } else {
+        tbody.innerHTML = state.events.map(row => {
+          const ev = row.event;
+          const pills = Object.values(row.targets || {}).map(ts => {
+            let cls = '';
+            let label = 'Not sent';
+            if (ts.last_status === 'failed') { cls = 'err'; label = 'Failed'; }
+            else if (ts.last_status === 'success' && ts.last_action === 'draft') { cls = 'warn'; label = 'Draft'; }
+            else if (ts.last_status === 'success') { cls = 'ok'; label = 'Published'; }
+            return `<span class="badge ${cls}">${escapeHtml(ts.target_name)}: ${label}</span>`;
+          }).join('');
+          return `<tr>
+            <td><strong>${escapeHtml(ev.date_display)}</strong><div class="muted">${escapeHtml(ev.time_display)}</div></td>
+            <td><strong>${escapeHtml(ev.title)}</strong><div class="muted">${escapeHtml(ev.category)}</div></td>
+            <td>${escapeHtml(ev.venue)}</td>
+            <td><div class="pills">${pills || '<span class="muted">No targets configured</span>'}</div></td>
+            <td><button type="button" onclick="openEventModal('${escapeHtml(ev.id)}')">Inspect &amp; Publish</button></td>
+          </tr>`;
+        }).join('');
+      }
+      document.getElementById('paginationInfo').textContent = `Page ${state.page} — ${state.total} events`;
+      document.getElementById('prevPageBtn').disabled = state.page <= 1;
+      document.getElementById('nextPageBtn').disabled = !state.hasNext;
+    }
+
+    async function openEventModal(eventId) {
+      const detail = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(eventId)}`);
+      state.currentEventDetail = detail;
+      const ev = detail.event;
+      document.getElementById('evDialogTitle').textContent = ev.title;
+      document.getElementById('evSrcTitle').textContent = ev.title;
+      document.getElementById('evSrcTime').textContent = `${ev.date_display} ${ev.time_display}`;
+      document.getElementById('evSrcVenue').textContent = [ev.venue, ev.venue_address].filter(Boolean).join(' — ');
+      document.getElementById('evSrcDesc').textContent = ev.description_clean || '(No description)';
+
+      const targets = (state.context && state.context.targets) || [];
+      if (!targets.length) {
+        document.getElementById('targetTabs').innerHTML = '';
+        document.getElementById('targetEditorPane').innerHTML = '<p class="muted">No publishing targets configured yet. Open "Targets &amp; Tokens" to add Menoinfo, Linked Events, or a Webhook.</p>';
+        document.getElementById('publishTargetsChecks').innerHTML = '';
+      } else {
+        state.activeTargetId = targets[0].id;
+        renderTargetTabs(targets);
+        renderTargetEditor(targets[0]);
+        document.getElementById('publishTargetsChecks').innerHTML = targets.filter(t => t.enabled).map(t =>
+          `<label style="display:inline-flex;align-items:center;gap:0.3rem;margin:0;"><input type="checkbox" class="pub-target-check" value="${escapeHtml(t.id)}" checked style="width:auto;"> ${escapeHtml(t.name)}</label>`
+        ).join('');
+      }
+      const canWrite = state.perms ? state.perms.has('write') : true;
+      document.getElementById('publishDraftBtn').classList.toggle('hidden', !canWrite);
+      document.getElementById('publishLiveBtn').classList.toggle('hidden', !canWrite);
+      document.getElementById('eventDialog').showModal();
+    }
+
+    function renderTargetTabs(targets) {
+      document.getElementById('targetTabs').innerHTML = targets.map(t =>
+        `<button type="button" role="tab" class="tab-btn ${t.id === state.activeTargetId ? 'active' : ''}" onclick="selectTargetTab('${escapeHtml(t.id)}')">${escapeHtml(t.name)}</button>`
+      ).join('');
+    }
+
+    function selectTargetTab(targetId) {
+      state.activeTargetId = targetId;
+      const targets = state.context.targets || [];
+      renderTargetTabs(targets);
+      const tgt = targets.find(t => t.id === targetId);
+      if (tgt) renderTargetEditor(tgt);
+    }
+
+    function renderTargetEditor(tgt) {
+      const ev = state.currentEventDetail.event;
+      const ov = (state.currentEventDetail.overrides || {})[tgt.id] || {};
+      const pane = document.getElementById('targetEditorPane');
+      pane.innerHTML = `
+        <div class="grid-2">
+          <div>
+            <label><input id="ovIncluded" type="checkbox" ${ov.included !== false ? 'checked' : ''} style="width:auto;"> Include event for ${escapeHtml(tgt.name)}</label>
+          </div>
+          <div>
+            <label for="ovState">Target Publish Mode</label>
+            <select id="ovState">
+              <option value="draft" ${(ov.publish_state || tgt.default_publish_state) === 'draft' ? 'selected' : ''}>Draft</option>
+              <option value="published" ${(ov.publish_state || tgt.default_publish_state) === 'published' ? 'selected' : ''}>Published</option>
+            </select>
+          </div>
+          <div>
+            <label for="ovTitle">Title Override</label>
+            <input id="ovTitle" value="${escapeHtml(ov.title_override || '')}" placeholder="${escapeHtml(ev.title)}">
+          </div>
+          <div>
+            <label for="ovVenue">Venue Override</label>
+            <input id="ovVenue" value="${escapeHtml(ov.venue_override || '')}" placeholder="${escapeHtml(ev.venue)}">
+          </div>
+          <div>
+            <label for="ovShortDesc">Short Description Override</label>
+            <input id="ovShortDesc" value="${escapeHtml(ov.short_description_override || '')}" placeholder="Optional short summary">
+          </div>
+          <div>
+            <label for="ovLink">Link URL Override</label>
+            <input id="ovLink" value="${escapeHtml(ov.link_url_override || '')}" placeholder="${escapeHtml(ev.link_url || '')}">
+          </div>
+          <div>
+            <label for="ovCats">Target Categories (comma-separated)</label>
+            <input id="ovCats" value="${escapeHtml((ov.target_categories || []).join(', '))}" placeholder="e.g. music, concerts">
+          </div>
+          <div>
+            <label for="ovCols">Target Collections / Topics (comma-separated)</label>
+            <input id="ovCols" value="${escapeHtml((ov.target_collections || []).join(', '))}" placeholder="Optional collection IDs">
+          </div>
+        </div>
+        <div style="margin-top:0.75rem;">
+          <label for="ovDesc">Description Override (HTML)</label>
+          <textarea id="ovDesc" placeholder="Leave blank to use source description">${escapeHtml(ov.description_override || '')}</textarea>
+        </div>
+        <div class="grid-2" style="margin-top:0.75rem;">
+          <div>
+            <label for="ovImgUrl">Custom Image URL (target-specific)</label>
+            <input id="ovImgUrl" value="${escapeHtml(ov.image_url || '')}" placeholder="https://... or upload below">
+            <label for="ovImgAlt" style="margin-top:0.4rem;">Image Alt Text</label>
+            <input id="ovImgAlt" value="${escapeHtml(ov.image_alt || '')}" placeholder="${escapeHtml(ev.title)}">
+          </div>
+          <div>
+            <label for="ovImgFile">Upload Custom Image</label>
+            <input id="ovImgFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+            <button id="uploadImgBtn" type="button" style="margin-top:0.4rem;">Upload Image</button>
+            ${ov.image_url ? `<img class="img-preview" src="${escapeHtml(ov.image_url)}" alt="${escapeHtml(ov.image_alt || ev.title)}">` : ''}
+          </div>
+        </div>
+        <div class="actions" style="margin-top:0.9rem;">
+          <button id="saveOverrideBtn" class="primary" type="button">Save Override</button>
+          <button id="resetOverrideBtn" class="danger" type="button">Reset Override</button>
+          <button id="previewPayloadBtn" type="button">Preview Target JSON</button>
+        </div>
+        <pre id="payloadPreviewBox" class="json-preview hidden" style="margin-top:0.75rem;"></pre>
+      `;
+
+      document.getElementById('uploadImgBtn').onclick = async () => {
+        const fileInput = document.getElementById('ovImgFile');
+        if (!fileInput.files || !fileInput.files[0]) return showNotice('Select an image file first.', true);
+        const fd = new FormData();
+        fd.append('file', fileInput.files[0]);
+        fd.append('event_id', ev.id);
+        try {
+          const asset = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/media`, { method: 'POST', body: fd });
+          document.getElementById('ovImgUrl').value = asset.public_url;
+          showNotice('Image uploaded. Click "Save Override" to attach it.');
+        } catch (e) { showNotice(e.message, true); }
+      };
+
+      document.getElementById('saveOverrideBtn').onclick = async () => {
+        const body = {
+          included: document.getElementById('ovIncluded').checked,
+          publish_state: document.getElementById('ovState').value,
+          title_override: document.getElementById('ovTitle').value.trim() || null,
+          venue_override: document.getElementById('ovVenue').value.trim() || null,
+          short_description_override: document.getElementById('ovShortDesc').value.trim() || null,
+          link_url_override: document.getElementById('ovLink').value.trim() || null,
+          description_override: document.getElementById('ovDesc').value.trim() || null,
+          image_url: document.getElementById('ovImgUrl').value.trim() || null,
+          image_alt: document.getElementById('ovImgAlt').value.trim() || null,
+          target_categories: document.getElementById('ovCats').value.split(',').map(s => s.trim()).filter(Boolean),
+          target_collections: document.getElementById('ovCols').value.split(',').map(s => s.trim()).filter(Boolean),
+        };
+        try {
+          const saved = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/overrides/${encodeURIComponent(tgt.id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          state.currentEventDetail.overrides[tgt.id] = saved;
+          showNotice(`Saved override for ${tgt.name}.`);
+          await loadEvents();
+        } catch (e) { showNotice(e.message, true); }
+      };
+
+      document.getElementById('resetOverrideBtn').onclick = async () => {
+        try {
+          await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/overrides/${encodeURIComponent(tgt.id)}`, { method: 'DELETE' });
+          delete state.currentEventDetail.overrides[tgt.id];
+          renderTargetEditor(tgt);
+          showNotice(`Reset override for ${tgt.name}.`);
+          await loadEvents();
+        } catch (e) { showNotice(e.message, true); }
+      };
+
+      document.getElementById('previewPayloadBtn').onclick = async () => {
+        try {
+          const prev = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/preview/${encodeURIComponent(tgt.id)}`, { method: 'POST' });
+          const box = document.getElementById('payloadPreviewBox');
+          box.textContent = JSON.stringify(prev.payload, null, 2);
+          box.classList.remove('hidden');
+        } catch (e) { showNotice(e.message, true); }
+      };
+    }
+
+    async function triggerPublish(modeOverride) {
+      if (!state.currentEventDetail) return;
+      const evId = state.currentEventDetail.event.id;
+      const targetIds = Array.from(document.querySelectorAll('.pub-target-check:checked')).map(el => el.value);
+      if (!targetIds.length) return showNotice('Select at least one target.', true);
+      try {
+        const res = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(evId)}/publish`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_ids: targetIds, mode_override: modeOverride }),
+        });
+        const okCount = res.results.filter(r => r.ok).length;
+        const failMsgs = res.results.filter(r => !r.ok).map(r => `${r.target_id}: ${r.error}`);
+        if (failMsgs.length) showNotice(`Published ${okCount}/${res.results.length}. Errors: ${failMsgs.join('; ')}`, true);
+        else showNotice(`Successfully sent to ${okCount} target(s) (${modeOverride}).`);
+        await loadEvents();
+      } catch (e) { showNotice(e.message, true); }
+    }
+
+    function openTargetsModal() {
+      const t = state.context.tenant;
+      document.getElementById('srcTunnusStatus').textContent = t.has_tunnus ? 'Configured' : 'Not set';
+      document.getElementById('srcBearerStatus').textContent = t.has_api_bearer_key ? 'Configured' : 'Not set';
+      document.getElementById('srcUpstreamBearerStatus').textContent = t.has_source_bearer_token ? 'Configured' : 'Not set';
+      document.getElementById('srcPasswordStatus').textContent = t.has_source_password ? 'Configured' : 'Not set';
+      document.getElementById('srcEmailInput').value = t.source_email || '';
+
+      const targets = state.context.targets || [];
+      document.getElementById('targetsList').innerHTML = targets.length
+        ? targets.map(tgt => `
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:0.45rem 0;border-bottom:1px solid var(--border);gap:0.5rem;flex-wrap:wrap;">
+            <div>
+              <strong>${escapeHtml(tgt.name)}</strong> <span class="badge">${escapeHtml(tgt.target_type)}</span>
+              <span class="badge ${tgt.has_credentials ? 'ok' : 'warn'}">${tgt.has_credentials ? 'Credentials saved (hidden)' : 'No credentials'}</span>
+            </div>
+            <div class="actions">
+              <button type="button" onclick="testTarget('${escapeHtml(tgt.id)}')">Test</button>
+              <button type="button" class="danger" onclick="deleteTarget('${escapeHtml(tgt.id)}')">Delete</button>
+            </div>
+          </div>`).join('')
+        : '<p class="muted">No publishing targets configured yet.</p>';
+      document.getElementById('targetsDialog').showModal();
+    }
+
+    async function testTarget(targetId) {
+      try {
+        const res = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/targets/${encodeURIComponent(targetId)}/test`, { method: 'POST' });
+        showNotice(res.ok ? (res.message || 'Target connection OK.') : (res.error || 'Target test failed.'), !res.ok);
+      } catch (e) { showNotice(e.message, true); }
+    }
+
+    async function deleteTarget(targetId) {
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/targets/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
+        await loadContextAndEvents();
+        openTargetsModal();
+      } catch (e) { showNotice(e.message, true); }
+    }
+
+    document.getElementById('saveSourceCredsBtn').onclick = async () => {
+      const body = {
+        tunnus: document.getElementById('srcTunnusInput').value || null,
+        api_bearer_key: document.getElementById('srcBearerInput').value || null,
+        bearer_token: document.getElementById('srcUpstreamBearerInput').value || null,
+        email: document.getElementById('srcEmailInput').value.trim(),
+        password: document.getElementById('srcPasswordInput').value || null,
+      };
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/source-credentials`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        document.getElementById('srcTunnusInput').value = '';
+        document.getElementById('srcBearerInput').value = '';
+        document.getElementById('srcUpstreamBearerInput').value = '';
+        document.getElementById('srcPasswordInput').value = '';
+        await loadContextAndEvents();
+        openTargetsModal();
+        showNotice('Source credentials updated.');
+      } catch (e) { showNotice(e.message, true); }
+    };
+
+    document.getElementById('saveTargetBtn').onclick = async () => {
+      const id = document.getElementById('tgtIdInput').value.trim();
+      const name = document.getElementById('tgtNameInput').value.trim();
+      const targetType = document.getElementById('tgtTypeInput').value;
+      const defaultState = document.getElementById('tgtDefaultStateInput').value;
+      const baseUrl = document.getElementById('tgtBaseUrlInput').value.trim();
+      const email = document.getElementById('tgtEmailInput').value.trim();
+      const password = document.getElementById('tgtPasswordInput').value;
+      const apiKey = document.getElementById('tgtApiKeyInput').value;
+      if (!id || !name) return showNotice('Target ID and Name are required.', true);
+
+      const creds = {};
+      if (email) creds.email = email;
+      if (password) creds.password = password;
+      if (apiKey) creds.api_key = apiKey;
+
+      const config = targetType === 'webhook' ? { url: baseUrl } : { base_url: baseUrl };
+      const existing = (state.context.targets || []).find(t => t.id === id);
+      try {
+        if (existing) {
+          await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/targets/${encodeURIComponent(id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, target_type: targetType, default_publish_state: defaultState, config, credentials: creds }),
+          });
+        } else {
+          await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/targets`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id, name, target_type: targetType, default_publish_state: defaultState, config, credentials: creds }),
+          });
+        }
+        document.getElementById('tgtPasswordInput').value = '';
+        document.getElementById('tgtApiKeyInput').value = '';
+        await loadContextAndEvents();
+        openTargetsModal();
+        showNotice(`Saved target '${name}'.`);
+      } catch (e) { showNotice(e.message, true); }
+    };
+
+    document.getElementById('logsBtn').onclick = async () => {
+      try {
+        const logs = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/publish-logs?limit=100`);
+        document.getElementById('logsTbody').innerHTML = logs.length
+          ? logs.map(l => `<tr>
+              <td>${escapeHtml((l.created_at || '').slice(0, 19).replace('T', ' '))}</td>
+              <td>${escapeHtml(l.event_id)}</td>
+              <td>${escapeHtml(l.target_id)}</td>
+              <td>${escapeHtml(l.action)}</td>
+              <td><span class="badge ${l.status === 'success' ? 'ok' : 'err'}">${escapeHtml(l.status)}</span></td>
+              <td>${l.external_url ? `<a href="${escapeHtml(l.external_url)}" target="_blank" rel="noopener">Open</a>` : escapeHtml(l.error_message || l.external_event_id || '—')}</td>
+            </tr>`).join('')
+          : '<tr><td colspan="6" class="muted">No publish logs yet.</td></tr>';
+        document.getElementById('logsDialog').showModal();
+      } catch (e) { showNotice(e.message, true); }
+    };
+
+    document.getElementById('syncBtn').onclick = async () => {
+      try {
+        const res = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/sync`, { method: 'POST' });
+        showNotice(`Synced ${res.events_count} events.`);
+        await loadContextAndEvents();
+      } catch (e) { showNotice(e.message, true); }
+    };
+    document.getElementById('targetsBtn').onclick = openTargetsModal;
+    document.getElementById('applyFiltersBtn').onclick = () => { state.page = 1; loadEvents(); };
+    document.getElementById('prevPageBtn').onclick = () => { if (state.page > 1) { state.page--; loadEvents(); } };
+    document.getElementById('nextPageBtn').onclick = () => { if (state.hasNext) { state.page++; loadEvents(); } };
+    document.getElementById('publishDraftBtn').onclick = () => triggerPublish('draft');
+    document.getElementById('publishLiveBtn').onclick = () => triggerPublish('published');
+    document.getElementById('signOutBtn').onclick = () => {
+      sessionStorage.removeItem('sieve_parish_token');
+      sessionStorage.removeItem('sieve_parish_bearer');
+      state.token = '';
+      state.bearerKey = '';
+      checkAuthAndLoad();
+    };
+
+    checkAuthAndLoad().catch(e => showNotice(e.message, true));
+  </script>
+</body>
+</html>

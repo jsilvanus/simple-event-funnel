@@ -220,6 +220,8 @@ async def verify_admin_oidc_jwt(token: str, oidc_cfg: Dict[str, Any]) -> Dict[st
 
     groups = _extract_groups(claims)
     roles = map_groups_to_roles(groups, oidc_cfg["role_map"])
+    if _has_global_sieve_admin_group(groups) and "admin" not in roles:
+        roles.append("admin")
     if "admin" not in roles:
         raise PermissionError(
             f"Admin role required (e.g. group '{', '.join(oidc_cfg['admin_groups'])}')."
@@ -294,3 +296,193 @@ async def authenticate_admin(
             ) from exc
 
     raise HTTPException(status_code=401, detail="Invalid or missing admin credentials.")
+
+
+PARISH_ROLE_LEVELS: Dict[str, int] = {
+    "read": 1,
+    "write": 2,
+    "config": 3,
+    "admin": 4,
+}
+
+
+def _has_global_sieve_admin_group(groups: List[str]) -> bool:
+    """Returns True if any Tunnus group is `parish/<tenant>/sieve-admin` (multi-tenant admin)."""
+    for g in groups:
+        cleaned = g.strip().lstrip("/")
+        if cleaned.startswith("parish/") and cleaned.endswith("/sieve-admin"):
+            middle = cleaned[len("parish/"):-len("/sieve-admin")]
+            if middle and "/" not in middle:
+                return True
+    return False
+
+
+def resolve_parish_role(
+    tenant: TenantConfig,
+    groups: List[str],
+    admin_groups: List[str],
+) -> Optional[str]:
+    """
+    Resolves the highest parish role for a user's Tunnus groups.
+    Automatically recognizes hierarchical groups:
+      parish/<tenant_id>/sieve-read < sieve-write < sieve-config < sieve-admin
+    Global admin groups (e.g. katrina-superuser) and any `parish/*/sieve-admin`
+    grant multi-tenant 'admin'.
+    Explicit tenant.staff_groups entries grant 'config' access for that tenant.
+    """
+    group_set = {g.strip().lstrip("/") for g in groups if g and g.strip()}
+    if any(g in group_set for g in admin_groups) or _has_global_sieve_admin_group(groups):
+        return "admin"
+
+    prefix = f"parish/{tenant.id}/sieve-"
+    best_role: Optional[str] = None
+    best_rank = 0
+
+    for lvl, rank in PARISH_ROLE_LEVELS.items():
+        if f"{prefix}{lvl}" in group_set and rank > best_rank:
+            best_role = lvl
+            best_rank = rank
+
+    if any(g in group_set for g in (tenant.staff_groups or [])) and PARISH_ROLE_LEVELS["config"] > best_rank:
+        best_role = "config"
+        best_rank = PARISH_ROLE_LEVELS["config"]
+
+    return best_role
+
+
+def permissions_for_parish_role(role: str) -> List[str]:
+    rank = PARISH_ROLE_LEVELS.get(role, 0)
+    return [lvl for lvl, r in PARISH_ROLE_LEVELS.items() if r <= rank]
+
+
+def get_parish_oidc_config() -> Dict[str, Any]:
+    """Reads Parish UI OIDC public client settings, falling back to Admin OIDC settings."""
+    admin_cfg = get_admin_oidc_config()
+    client_id = os.getenv("PARISH_OIDC_CLIENT_ID", "").strip() or admin_cfg["client_id"]
+    issuer = os.getenv("PARISH_OIDC_ISSUER", admin_cfg["issuer"]).strip().rstrip("/")
+    scopes = os.getenv("PARISH_OIDC_SCOPES", admin_cfg["scopes"]).strip() or "openid profile email groups"
+    return {
+        "enabled": bool(client_id),
+        "issuer": issuer,
+        "client_id": client_id,
+        "scopes": scopes,
+        "admin_groups": admin_cfg["admin_groups"],
+    }
+
+
+async def authenticate_parish_staff(
+    tenant: TenantConfig,
+    authorization: Optional[str],
+    x_tenant_key: Optional[str] = None,
+    required_level: str = "read",
+) -> Dict[str, Any]:
+    """
+    Authenticates parish-scoped staff for a single tenant with hierarchical permissions:
+    1. Tunnus OIDC JWT: checks `parish/<tenant_id>/sieve-read|write|config|admin`,
+       `tenant.staff_groups`, or `ADMIN_OIDC_ADMIN_GROUPS`.
+    2. Tenant Bearer key (when tenant.auth_mode == 'bearer'): X-Tenant-Key or Bearer token matches api_bearer_key.
+    3. Local dev mode (no OIDC client ID and tenant.auth_mode != 'bearer'): open access.
+    """
+    oidc_cfg = get_parish_oidc_config()
+    bearer_auth_enabled = tenant.auth_mode == "bearer" and bool(tenant.api_bearer_key)
+
+    if not oidc_cfg["enabled"] and not bearer_auth_enabled:
+        return {
+            "auth_required": False,
+            "authenticated": True,
+            "auth_method": "none",
+            "user": {
+                "role": "admin",
+                "permissions": permissions_for_parish_role("admin"),
+                "sub": "local-dev",
+                "tenant_id": tenant.id,
+            },
+        }
+
+    bearer_val = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_val = authorization[7:].strip()
+    key_candidate = (x_tenant_key or "").strip() or bearer_val
+
+    if bearer_auth_enabled and key_candidate and hmac.compare_digest(key_candidate, tenant.api_bearer_key):
+        return {
+            "auth_required": True,
+            "authenticated": True,
+            "auth_method": "bearer",
+            "user": {
+                "role": "admin",
+                "permissions": permissions_for_parish_role("admin"),
+                "sub": f"tenant-key:{tenant.id}",
+                "tenant_id": tenant.id,
+            },
+        }
+
+    if oidc_cfg["enabled"] and bearer_val:
+        try:
+            issuer = oidc_cfg["issuer"]
+            client_id = oidc_cfg["client_id"]
+            jwks = await _fetch_jwks(issuer)
+            signing_key = _select_signing_key(jwks, bearer_val)
+            claims = jwt.decode(
+                bearer_val,
+                signing_key,
+                algorithms=["RS256", "ES256", "PS256"],
+                issuer=issuer,
+                options={"verify_aud": False},
+            )
+            if claims.get("anonymous") is True:
+                raise PermissionError("Anonymous tokens cannot access parish UI.")
+
+            aud = claims.get("aud")
+            azp = claims.get("azp")
+            tok_client_id = claims.get("client_id")
+            aud_matches = (
+                (isinstance(aud, str) and aud == client_id)
+                or (isinstance(aud, list) and client_id in aud)
+                or (azp == client_id)
+                or (tok_client_id == client_id)
+            )
+            if not aud_matches:
+                raise jwt.InvalidAudienceError("Token audience/client_id does not match parish OIDC client.")
+
+            groups = _extract_groups(claims)
+            role = resolve_parish_role(tenant, groups, oidc_cfg["admin_groups"])
+            if role is None:
+                raise PermissionError(
+                    f"Missing Tunnus group 'parish/{tenant.id}/sieve-{required_level}' (or higher)."
+                )
+
+            if PARISH_ROLE_LEVELS[role] < PARISH_ROLE_LEVELS.get(required_level, 1):
+                raise PermissionError(
+                    f"Insufficient parish permissions: requires 'sieve-{required_level}' (have 'sieve-{role}')."
+                )
+
+            return {
+                "auth_required": True,
+                "authenticated": True,
+                "auth_method": "oidc",
+                "user": {
+                    "role": role,
+                    "permissions": permissions_for_parish_role(role),
+                    "sub": claims.get("sub"),
+                    "email": claims.get("email"),
+                    "name": claims.get("name"),
+                    "groups": groups,
+                    "tenant_id": tenant.id,
+                },
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.warning("Parish OIDC JWT validation failed (tenant=%s): %s", tenant.id, exc)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired parish OIDC token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+
+    raise HTTPException(
+        status_code=401,
+        detail="Parish staff authentication required.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
