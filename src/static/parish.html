@@ -367,6 +367,12 @@
             <label for="tgtApiKeyInput">Target API Key / Bearer Token (write-only)</label>
             <input id="tgtApiKeyInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
           </div>
+          <div style="grid-column:1 / -1;">
+            <label style="display:inline-flex;align-items:center;gap:0.4rem;margin:0;">
+              <input id="tgtEnforceDraftInput" type="checkbox" style="width:auto;">
+              Enforce draft-only (publish manually on target site)
+            </label>
+          </div>
         </div>
         <div style="margin-top:0.75rem;" class="actions">
           <button id="saveTargetBtn" class="primary" type="button">Save Target</button>
@@ -576,7 +582,8 @@
             if (ts.last_status === 'failed') { cls = 'err'; label = 'Failed'; }
             else if (ts.last_status === 'success' && ts.last_action === 'draft') { cls = 'warn'; label = 'Draft'; }
             else if (ts.last_status === 'success') { cls = 'ok'; label = 'Published'; }
-            return `<span class="badge ${cls}">${escapeHtml(ts.target_name)}: ${label}</span>`;
+            const linkHtml = ts.external_url ? ` <a href="${escapeHtml(ts.external_url)}" target="_blank" rel="noopener">Open</a>` : '';
+            return `<span class="badge ${cls}">${escapeHtml(ts.target_name)}: ${label}${linkHtml}</span>`;
           }).join('');
           return `<tr>
             <td><strong>${escapeHtml(ev.date_display)}</strong><div class="muted">${escapeHtml(ev.time_display)}</div></td>
@@ -616,8 +623,9 @@
         ).join('');
       }
       const canWrite = state.perms ? state.perms.has('write') : true;
+      const allDraftOnly = targets.length > 0 && targets.filter(t => t.enabled).every(t => t.config && t.config.enforce_draft_only);
       document.getElementById('publishDraftBtn').classList.toggle('hidden', !canWrite);
-      document.getElementById('publishLiveBtn').classList.toggle('hidden', !canWrite);
+      document.getElementById('publishLiveBtn').classList.toggle('hidden', !canWrite || allDraftOnly);
       document.getElementById('eventDialog').showModal();
     }
 
@@ -645,10 +653,10 @@
             <label><input id="ovIncluded" type="checkbox" ${ov.included !== false ? 'checked' : ''} style="width:auto;"> Include event for ${escapeHtml(tgt.name)}</label>
           </div>
           <div>
-            <label for="ovState">Target Publish Mode</label>
-            <select id="ovState">
-              <option value="draft" ${(ov.publish_state || tgt.default_publish_state) === 'draft' ? 'selected' : ''}>Draft</option>
-              <option value="published" ${(ov.publish_state || tgt.default_publish_state) === 'published' ? 'selected' : ''}>Published</option>
+            <label for="ovState">Target Publish Mode ${(tgt.config && tgt.config.enforce_draft_only) ? '<span class="badge warn">Draft-only enforced</span>' : ''}</label>
+            <select id="ovState" ${(tgt.config && tgt.config.enforce_draft_only) ? 'disabled' : ''}>
+              <option value="draft" ${((tgt.config && tgt.config.enforce_draft_only) || (ov.publish_state || tgt.default_publish_state) === 'draft') ? 'selected' : ''}>Draft</option>
+              <option value="published" ${(!(tgt.config && tgt.config.enforce_draft_only) && (ov.publish_state || tgt.default_publish_state) === 'published') ? 'selected' : ''}>Published</option>
             </select>
           </div>
           <div>
@@ -772,10 +780,11 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target_ids: targetIds, mode_override: modeOverride }),
         });
-        const okCount = res.results.filter(r => r.ok).length;
+        const okResults = res.results.filter(r => r.ok);
         const failMsgs = res.results.filter(r => !r.ok).map(r => `${r.target_id}: ${r.error}`);
-        if (failMsgs.length) showNotice(`Published ${okCount}/${res.results.length}. Errors: ${failMsgs.join('; ')}`, true);
-        else showNotice(`Successfully sent to ${okCount} target(s) (${modeOverride}).`);
+        const links = okResults.filter(r => r.external_url).map(r => `${r.target_id}: ${r.external_url}`);
+        if (failMsgs.length) showNotice(`Sent ${okResults.length}/${res.results.length}. Errors: ${failMsgs.join('; ')}`, true);
+        else showNotice(`Sent to ${okResults.length} target(s).` + (links.length ? ` Links: ${links.join(' | ')}` : ''));
         await loadEvents();
       } catch (e) { showNotice(e.message, true); }
     }
@@ -794,6 +803,7 @@
           <div style="display:flex;justify-content:space-between;align-items:center;padding:0.45rem 0;border-bottom:1px solid var(--border);gap:0.5rem;flex-wrap:wrap;">
             <div>
               <strong>${escapeHtml(tgt.name)}</strong> <span class="badge">${escapeHtml(tgt.target_type)}</span>
+              ${(tgt.config && tgt.config.enforce_draft_only) ? '<span class="badge warn">Draft-only</span>' : ''}
               <span class="badge ${tgt.has_credentials ? 'ok' : 'warn'}">${tgt.has_credentials ? 'Credentials saved (hidden)' : 'No credentials'}</span>
             </div>
             <div class="actions">
@@ -860,7 +870,10 @@
       if (password) creds.password = password;
       if (apiKey) creds.api_key = apiKey;
 
-      const config = targetType === 'webhook' ? { url: baseUrl } : { base_url: baseUrl };
+      const enforceDraftOnly = document.getElementById('tgtEnforceDraftInput').checked;
+      const config = targetType === 'webhook'
+        ? { url: baseUrl, enforce_draft_only: enforceDraftOnly }
+        : { base_url: baseUrl, enforce_draft_only: enforceDraftOnly };
       const existing = (state.context.targets || []).find(t => t.id === id);
       try {
         if (existing) {

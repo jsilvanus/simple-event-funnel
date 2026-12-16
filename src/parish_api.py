@@ -462,13 +462,15 @@ async def parish_preview_payload(
         raise HTTPException(status_code=404, detail=f"Event '{event_id}' not found.")
 
     ov = await db_manager.get_override(tenant.id, event_id, target_id)
-    pub_state = mode if mode in ("draft", "published") else (ov.publish_state if ov else target.default_publish_state)
+    requested_state = mode if mode in ("draft", "published") else (ov.publish_state if ov else target.default_publish_state)
     adapter = create_target_adapter(target)
+    pub_state = adapter.effective_publish_state(requested_state)  # type: ignore[arg-type]
     return {
         "target_id": target.id,
         "target_type": target.target_type,
         "publish_state": pub_state,
-        "payload": adapter.build_payload(event, ov, pub_state),  # type: ignore[arg-type]
+        "enforce_draft_only": adapter.enforce_draft_only,
+        "payload": adapter.build_payload(event, ov, pub_state),
     }
 
 
@@ -540,8 +542,9 @@ async def parish_publish_event(
             results.append({"target_id": target_id, "ok": False, "skipped": True, "error": "Event is excluded for this target."})
             continue
 
-        pub_state = payload.mode_override or (ov.publish_state if ov else target.default_publish_state)
+        requested_state = payload.mode_override or (ov.publish_state if ov else target.default_publish_state)
         adapter = create_target_adapter(target)
+        pub_state = adapter.effective_publish_state(requested_state)  # type: ignore[arg-type]
         built_payload = adapter.build_payload(event, ov, pub_state)
 
         if payload.dry_run:
@@ -583,6 +586,7 @@ async def parish_publish_event(
                 "ok": True,
                 "action": action,
                 "publish_state": pub_state,
+                "enforce_draft_only": adapter.enforce_draft_only,
                 "external_event_id": entry.external_event_id,
                 "external_url": entry.external_url,
                 "mock_mode": bool(pub_res.get("mock_mode")),

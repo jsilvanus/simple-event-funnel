@@ -87,6 +87,13 @@ class PublishTargetAdapter(ABC):
         self.config = dict(target.config or {})
         self.credentials = dict(target.credentials or {})
 
+    @property
+    def enforce_draft_only(self) -> bool:
+        return bool(self.config.get("enforce_draft_only"))
+
+    def effective_publish_state(self, requested: PublishState) -> PublishState:
+        return "draft" if self.enforce_draft_only else requested
+
     @abstractmethod
     def build_payload(
         self,
@@ -143,6 +150,7 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
         publish_state: PublishState,
     ) -> Dict[str, Any]:
         merged = _merge_event_fields(event, override, self.config)
+        effective_state = self.effective_publish_state(publish_state)
         start_utc = _to_utc_iso(event.start_time)
         end_utc = _to_utc_iso(event.end_time) if event.end_time else None
 
@@ -167,7 +175,7 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
             "inLanguage": self.lang,
             "languages": [self.lang],
             "currentInputLang": self.lang,
-            "saveAsDraft": (publish_state == "draft"),
+            "saveAsDraft": (effective_state == "draft"),
             "alt": {
                 self.lang: {
                     "name": merged["title"],
@@ -306,6 +314,7 @@ class LinkedEventsTargetAdapter(PublishTargetAdapter):
         publish_state: PublishState,
     ) -> Dict[str, Any]:
         merged = _merge_event_fields(event, override, self.config)
+        effective_state = self.effective_publish_state(publish_state)
         lang = str(self.config.get("lang") or "fi")
         payload: Dict[str, Any] = {
             "name": {lang: merged["title"]},
@@ -313,7 +322,7 @@ class LinkedEventsTargetAdapter(PublishTargetAdapter):
             "short_description": {lang: merged["short_description"]},
             "start_time": event.start_time,
             "end_time": event.end_time,
-            "publication_status": "public" if publish_state == "published" else "draft",
+            "publication_status": "public" if effective_state == "published" else "draft",
             "location_extra_info": {lang: merged["venue_address"]},
             "keywords": [{"@id": k} if k.startswith("http") else {"id": k} for k in merged["categories"]],
         }
@@ -407,9 +416,10 @@ class WebhookTargetAdapter(PublishTargetAdapter):
         publish_state: PublishState,
     ) -> Dict[str, Any]:
         merged = _merge_event_fields(event, override, self.config)
+        effective_state = self.effective_publish_state(publish_state)
         return {
             "event_id": event.id,
-            "publish_state": publish_state,
+            "publish_state": effective_state,
             "start_time": event.start_time,
             "end_time": event.end_time,
             **merged,

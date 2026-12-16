@@ -337,3 +337,56 @@ def test_parish_hierarchical_tunnus_scopes(monkeypatch):
             assert (await client.get("/api/v1/admin/tenants", headers={"Authorization": f"Bearer {admin_tok}"})).status_code == 200
 
     asyncio.run(_run())
+
+
+def test_enforce_draft_only_overrides_publish_mode_and_returns_link():
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "srk-draft",
+                    "name": "Draft Parish",
+                    "source_type": "kirkon-tapahtumat",
+                    "base_url": "https://api.kirkontapahtumat.example.fi",
+                    "mock_mode": "always",
+                },
+            )
+            await client.post(
+                "/api/v1/parish/srk-draft/targets",
+                json={
+                    "id": "menoinfo",
+                    "name": "Menoinfo",
+                    "target_type": "townbase",
+                    "default_publish_state": "published",
+                    "config": {
+                        "base_url": "https://hame.menoinfo.fi",
+                        "mock_mode": "always",
+                        "enforce_draft_only": True,
+                    },
+                },
+            )
+            events = (await client.get("/api/v1/parish/srk-draft/events")).json()["items"]
+            ev_id = events[0]["event"]["id"]
+
+            # Preview with ?mode=published must still force draft
+            prev = await client.post(f"/api/v1/parish/srk-draft/events/{ev_id}/preview/menoinfo?mode=published")
+            assert prev.status_code == 200
+            assert prev.json()["publish_state"] == "draft"
+            assert prev.json()["enforce_draft_only"] is True
+            assert prev.json()["payload"]["saveAsDraft"] is True
+
+            # Publish with mode_override="published" must still force draft and return external_url
+            pub = await client.post(
+                f"/api/v1/parish/srk-draft/events/{ev_id}/publish",
+                json={"target_ids": ["menoinfo"], "mode_override": "published"},
+            )
+            assert pub.status_code == 200
+            res = pub.json()["results"][0]
+            assert res["ok"] is True
+            assert res["action"] == "draft"
+            assert res["publish_state"] == "draft"
+            assert res["enforce_draft_only"] is True
+            assert res["external_url"].startswith("https://hame.menoinfo.fi/fi-FI/event/")
+
+    asyncio.run(_run())

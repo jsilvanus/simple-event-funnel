@@ -698,7 +698,10 @@ class MenoinfoAdapter(EventSourceAdapter):
 
         desc_html = payload.description_html or (f"<p>{payload.short_description}</p>" if payload.short_description else f"<p>{payload.title}</p>")
         desc_short = payload.short_description or clean_html_text(desc_html)[:160]
-        save_as_draft = self.default_save_as_draft if payload.save_as_draft is None else payload.save_as_draft
+        if bool(self.source_config.get("enforce_draft_only")):
+            save_as_draft = True
+        else:
+            save_as_draft = self.default_save_as_draft if payload.save_as_draft is None else payload.save_as_draft
 
         default_cats = self.source_config.get("default_categories") or []
         default_cols = self.source_config.get("default_collections") or []
@@ -753,7 +756,10 @@ class MenoinfoAdapter(EventSourceAdapter):
         return body
 
     async def create_event(self, payload: EventCreateRequest) -> EventCreateResult:
-        save_as_draft = self.default_save_as_draft if payload.save_as_draft is None else payload.save_as_draft
+        if bool(self.source_config.get("enforce_draft_only")):
+            save_as_draft = True
+        else:
+            save_as_draft = self.default_save_as_draft if payload.save_as_draft is None else payload.save_as_draft
         if self.mock_mode == "always" or (self.mock_mode == "auto" and not self.is_write_configured):
             mock_id = f"menoinfo-mock-{int(time.time())}"
             return EventCreateResult(
