@@ -298,10 +298,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware for Canva frontend, infonäytöt and local dev
+# CORS middleware for Canva frontend, infonäytöt and local dev.
+# Configure additional trusted browser origins with CORS_ORIGINS (comma-separated).
+cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "https://app-aagrmsxkmvw.canva-apps.com").split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
