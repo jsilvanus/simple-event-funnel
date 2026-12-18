@@ -1,6 +1,7 @@
 import logging
 import os
 import uuid
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -16,6 +17,10 @@ from .models import (
     EventTargetOverride,
     EventTargetOverrideRequest,
     MediaAsset,
+    MenoinfoCredentialsUpdate,
+    MenoinfoCredentialsView,
+    LinkedEventsCredentialsUpdate,
+    LinkedEventsCredentialsView,
     MapsConfig,
     ParishSettingsUpdateRequest,
     ParishSourceCredentialsUpdate,
@@ -29,6 +34,7 @@ from .models import (
     SourceConfig,
     SyncResult,
     TenantConfig,
+    UserServiceCredential,
 )
 from .sources import configured_sources, effective_sources, storage_key
 from .targets import create_target_adapter
@@ -63,9 +69,25 @@ require_parish_config = _require_parish_level("config")
 require_parish_admin = _require_parish_level("admin")
 
 
-def _to_target_view(t: PublishTargetConfig) -> PublishTargetView:
+def _to_target_view(
+    t: PublishTargetConfig,
+    user_credential: Optional[UserServiceCredential] = None,
+) -> PublishTargetView:
     """Returns a parish-safe view of a publish target (never exposes secret values)."""
-    creds = {k: v for k, v in (t.credentials or {}).items() if v is not None and str(v) != ""}
+    is_personal = t.target_type in ("townbase", "menoinfo", "linked-events")
+    safe_config = dict(t.config or {})
+    if t.target_type in ("townbase", "menoinfo"):
+        safe_config.pop("email", None)
+        safe_config.pop("password", None)
+        safe_config.pop("_human_credential_bound", None)
+    elif t.target_type == "linked-events":
+        safe_config.pop("api_key", None)
+        safe_config.pop("_human_credential_bound", None)
+    creds = (
+        {}
+        if is_personal
+        else {k: v for k, v in (t.credentials or {}).items() if v is not None and str(v) != ""}
+    )
     return PublishTargetView(
         id=t.id,
         tenant_id=t.tenant_id,
@@ -73,12 +95,116 @@ def _to_target_view(t: PublishTargetConfig) -> PublishTargetView:
         target_type=t.target_type,
         enabled=t.enabled,
         default_publish_state=t.default_publish_state,
-        config=dict(t.config or {}),
+        config=safe_config,
         has_credentials=bool(creds),
         credential_keys=sorted(creds.keys()),
+        has_user_credentials=bool(
+            user_credential
+            and user_credential.password
+            and (
+                t.target_type == "linked-events"
+                or bool(user_credential.email)
+            )
+        ),
         created_at=t.created_at,
         updated_at=t.updated_at,
     )
+
+
+def _human_user_id(auth_result: Dict[str, Any]) -> str:
+    user = auth_result.get("user") or {}
+    user_id = str(user.get("sub") or "").strip()
+    if (
+        auth_result.get("auth_method") != "oidc"
+        or user.get("is_service")
+        or not user.get("is_human")
+        or not user_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Menoinfo publishing requires a signed-in human Tunnus user.",
+        )
+    return user_id
+
+
+async def _target_views_with_user_credentials(
+    tenant: TenantConfig, auth_result: Dict[str, Any]
+) -> List[PublishTargetView]:
+    user_id = (
+        str((auth_result.get("user") or {}).get("sub") or "").strip()
+        if auth_result.get("auth_method") == "oidc"
+        else ""
+    )
+    views: List[PublishTargetView] = []
+    for target in await db_manager.list_targets(tenant.id):
+        user_credential = None
+        if user_id and target.target_type in ("townbase", "menoinfo", "linked-events"):
+            service = (
+                "linked-events"
+                if target.target_type == "linked-events"
+                else "menoinfo"
+            )
+            user_credential = await db_manager.get_user_credential(
+                tenant.id, user_id, service, "target", target.id
+            )
+        views.append(_to_target_view(target, user_credential))
+    return views
+
+
+async def _load_user_publishing_target(
+    tenant: TenantConfig,
+    target: PublishTargetConfig,
+    auth_result: Dict[str, Any],
+) -> PublishTargetConfig:
+    user_id = _human_user_id(auth_result)
+    service = (
+        "linked-events"
+        if target.target_type == "linked-events"
+        else "menoinfo"
+    )
+    credential = await db_manager.get_user_credential(
+        tenant.id, user_id, service, "target", target.id
+    )
+    if not credential or not credential.password:
+        label = "Linked Events API key" if service == "linked-events" else "Menoinfo login"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Save your own {label} for target '{target.id}' before sending.",
+        )
+    credentials = (
+        {"api_key": credential.password}
+        if service == "linked-events"
+        else {"email": credential.email, "password": credential.password}
+    )
+    return target.model_copy(
+        update={
+            "credentials": credentials,
+            "config": {**(target.config or {}), "_human_credential_bound": True},
+        }
+    )
+
+
+async def _validate_personal_service_resource(
+    tenant: TenantConfig, resource_type: str, resource_id: str
+) -> None:
+    if resource_type == "target":
+        target = await db_manager.get_target(tenant.id, resource_id)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"Target '{resource_id}' not found.")
+        if target.target_type not in ("townbase", "menoinfo", "linked-events"):
+            raise HTTPException(status_code=400, detail="The selected target does not use personal credentials.")
+        return
+    if resource_type == "source":
+        source = next(
+            (src for src in configured_sources(tenant) if src.id == resource_id),
+            None,
+        )
+        if not source:
+            raise HTTPException(status_code=404, detail=f"Source '{resource_id}' not found.")
+        if source.type not in ("townbase", "menoinfo", "linked-events"):
+            raise HTTPException(status_code=400, detail="The selected source does not use personal credentials.")
+        return
+    raise HTTPException(status_code=400, detail="resource_type must be 'target' or 'source'.")
 
 
 def _source_as_tenant(tenant: TenantConfig, src: SourceConfig) -> TenantConfig:
@@ -220,7 +346,10 @@ async def parish_context(ctx: Dict[str, Any] = Depends(require_parish_read)):
                 "tenant": tenant.maps.tenant or "",
             },
         },
-        "targets": [_to_target_view(t) for t in targets],
+        "targets": [
+            view.model_dump()
+            for view in await _target_views_with_user_credentials(tenant, ctx["auth"])
+        ],
         "sync_status": sync_status,
         "user": ctx["auth"].get("user"),
     }
@@ -345,6 +474,17 @@ async def update_parish_source_credentials(
 ):
     """Write-only update for parish's own upstream tokens/credentials; never returns secret values."""
     tenant: TenantConfig = ctx["tenant"]
+    has_personal_source = tenant.source_type in ("menoinfo", "townbase", "linked-events") or any(
+        source.type in ("menoinfo", "townbase", "linked-events") for source in configured_sources(tenant)
+    )
+    if has_personal_source and (payload.email or payload.password or payload.api_key):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Publishing service credentials are personal and cannot be stored as "
+                "shared parish source credentials."
+            ),
+        )
     updates: Dict[str, Any] = {}
     if payload.tunnus is not None and payload.tunnus.strip():
         updates["tunnus"] = payload.tunnus.strip()
@@ -503,8 +643,7 @@ async def parish_get_event_detail(
 
 @router.get("/api/v1/parish/{tenant_id}/targets", response_model=List[PublishTargetView])
 async def parish_list_targets(ctx: Dict[str, Any] = Depends(require_parish_read)):
-    targets = await db_manager.list_targets(ctx["tenant"].id)
-    return [_to_target_view(t) for t in targets]
+    return await _target_views_with_user_credentials(ctx["tenant"], ctx["auth"])
 
 
 @router.post("/api/v1/parish/{tenant_id}/targets", response_model=PublishTargetView, status_code=201)
@@ -516,6 +655,22 @@ async def parish_create_target(
     existing = await db_manager.get_target(tenant.id, payload.id)
     if existing:
         raise HTTPException(status_code=409, detail=f"Target '{payload.id}' already exists.")
+    if payload.target_type in ("townbase", "menoinfo", "linked-events") and payload.credentials:
+        raise HTTPException(
+            status_code=400,
+            detail="Publishing credentials are personal; save them through the signed-in user's credential endpoint.",
+        )
+    target_config = dict(payload.config or {})
+    if (
+        payload.target_type in ("townbase", "menoinfo") and
+        (target_config.get("email") or target_config.get("password"))
+    ) or (
+        payload.target_type == "linked-events" and target_config.get("api_key")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Publishing credentials cannot be stored in shared target configuration.",
+        )
     target = PublishTargetConfig(
         id=payload.id,
         tenant_id=tenant.id,
@@ -523,8 +678,12 @@ async def parish_create_target(
         target_type=payload.target_type,
         enabled=payload.enabled,
         default_publish_state=payload.default_publish_state,
-        config=dict(payload.config or {}),
-        credentials={k: v for k, v in (payload.credentials or {}).items() if v is not None and str(v) != ""},
+        config=target_config,
+        credentials=(
+            {}
+            if payload.target_type in ("townbase", "menoinfo", "linked-events")
+            else {k: v for k, v in (payload.credentials or {}).items() if v is not None and str(v) != ""}
+        ),
     )
     saved = await db_manager.upsert_target(target)
     return _to_target_view(saved)
@@ -551,13 +710,41 @@ async def parish_update_target(
     if payload.default_publish_state is not None:
         updates["default_publish_state"] = payload.default_publish_state
     if payload.config is not None:
-        updates["config"] = dict(payload.config)
+        config_update = dict(payload.config)
+        resulting_type = payload.target_type or existing.target_type
+        if (
+            resulting_type in ("townbase", "menoinfo") and
+            (config_update.get("email") or config_update.get("password"))
+        ) or (
+            resulting_type == "linked-events" and config_update.get("api_key")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Publishing credentials cannot be stored in shared target configuration.",
+            )
+        updates["config"] = config_update
     if payload.credentials is not None:
-        merged_creds = dict(existing.credentials or {})
-        for k, v in payload.credentials.items():
-            if v is not None and str(v) != "":
-                merged_creds[k] = v
-        updates["credentials"] = merged_creds
+        resulting_type = payload.target_type or existing.target_type
+        if resulting_type in ("townbase", "menoinfo", "linked-events"):
+            updates["credentials"] = {}
+        else:
+            merged_creds = dict(existing.credentials or {})
+            for k, v in payload.credentials.items():
+                if v is not None and str(v) != "":
+                    merged_creds[k] = v
+            updates["credentials"] = merged_creds
+        if resulting_type in ("townbase", "menoinfo", "linked-events") and any(payload.credentials.values()):
+            raise HTTPException(
+                status_code=400,
+                detail="Publishing credentials are personal; save them for your signed-in user instead.",
+            )
+    elif (payload.target_type or existing.target_type) in ("townbase", "menoinfo", "linked-events"):
+        updates["credentials"] = {}
+    if (payload.target_type or existing.target_type) in ("townbase", "menoinfo", "linked-events"):
+        clean_config = dict(updates.get("config", existing.config) or {})
+        for key in ("email", "password", "api_key", "_human_credential_bound"):
+            clean_config.pop(key, None)
+        updates["config"] = clean_config
 
     saved = await db_manager.upsert_target(existing.model_copy(update=updates))
     return _to_target_view(saved)
@@ -568,10 +755,176 @@ async def parish_delete_target(
     target_id: str,
     ctx: Dict[str, Any] = Depends(require_parish_config),
 ):
+    existing = await db_manager.get_target(ctx["tenant"].id, target_id)
     deleted = await db_manager.delete_target(ctx["tenant"].id, target_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Target '{target_id}' not found.")
+    if existing and existing.target_type in ("townbase", "menoinfo", "linked-events"):
+        service = "linked-events" if existing.target_type == "linked-events" else "menoinfo"
+        await db_manager.delete_user_credentials_for_resource(
+            ctx["tenant"].id, service, "target", target_id
+        )
     return {"ok": True, "deleted": target_id}
+
+
+@router.get(
+    "/api/v1/parish/{tenant_id}/menoinfo-credentials/{resource_type}/{resource_id}",
+    response_model=MenoinfoCredentialsView,
+)
+async def parish_get_menoinfo_credentials(
+    resource_type: str,
+    resource_id: str,
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    tenant: TenantConfig = ctx["tenant"]
+    await _validate_personal_service_resource(tenant, resource_type, resource_id)
+    user_id = _human_user_id(ctx["auth"])
+    credential = await db_manager.get_user_credential(
+        tenant.id, user_id, "menoinfo", resource_type, resource_id
+    )
+    return MenoinfoCredentialsView(
+        target_type=resource_type,  # type: ignore[arg-type]
+        resource_id=resource_id,
+        has_credentials=bool(credential and credential.email and credential.password),
+    )
+
+
+@router.put(
+    "/api/v1/parish/{tenant_id}/menoinfo-credentials/{resource_type}/{resource_id}",
+    response_model=MenoinfoCredentialsView,
+)
+async def parish_save_menoinfo_credentials(
+    resource_type: str,
+    resource_id: str,
+    payload: MenoinfoCredentialsUpdate,
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    tenant: TenantConfig = ctx["tenant"]
+    await _validate_personal_service_resource(tenant, resource_type, resource_id)
+    user_id = _human_user_id(ctx["auth"])
+    existing = await db_manager.get_user_credential(
+        tenant.id, user_id, "menoinfo", resource_type, resource_id
+    )
+    email = (payload.email if payload.email is not None else (existing.email if existing else "")).strip()
+    password = payload.password if payload.password is not None and payload.password else (
+        existing.password if existing else ""
+    )
+    if not email or not password:
+        raise HTTPException(
+            status_code=422,
+            detail="Both Menoinfo email and password are required.",
+        )
+    await db_manager.upsert_user_credential(
+        UserServiceCredential(
+            tenant_id=tenant.id,
+            user_id=user_id,
+            service="menoinfo",
+            resource_type=resource_type,  # type: ignore[arg-type]
+            resource_id=resource_id,
+            email=email,
+            password=password,
+        )
+    )
+    return MenoinfoCredentialsView(
+        target_type=resource_type,  # type: ignore[arg-type]
+        resource_id=resource_id,
+        has_credentials=True,
+    )
+
+
+@router.delete(
+    "/api/v1/parish/{tenant_id}/menoinfo-credentials/{resource_type}/{resource_id}"
+)
+async def parish_delete_menoinfo_credentials(
+    resource_type: str,
+    resource_id: str,
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    tenant: TenantConfig = ctx["tenant"]
+    await _validate_personal_service_resource(tenant, resource_type, resource_id)
+    user_id = _human_user_id(ctx["auth"])
+    await db_manager.delete_user_credential(
+        tenant.id, user_id, "menoinfo", resource_type, resource_id
+    )
+    return {"ok": True, "resource_type": resource_type, "resource_id": resource_id}
+
+
+@router.get(
+    "/api/v1/parish/{tenant_id}/linked-events-credentials/{resource_type}/{resource_id}",
+    response_model=LinkedEventsCredentialsView,
+)
+async def parish_get_linked_events_credentials(
+    resource_type: str,
+    resource_id: str,
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    tenant: TenantConfig = ctx["tenant"]
+    await _validate_personal_service_resource(tenant, resource_type, resource_id)
+    user_id = _human_user_id(ctx["auth"])
+    credential = await db_manager.get_user_credential(
+        tenant.id, user_id, "linked-events", resource_type, resource_id
+    )
+    return LinkedEventsCredentialsView(
+        target_type=resource_type,  # type: ignore[arg-type]
+        resource_id=resource_id,
+        has_credentials=bool(credential and credential.password),
+    )
+
+
+@router.put(
+    "/api/v1/parish/{tenant_id}/linked-events-credentials/{resource_type}/{resource_id}",
+    response_model=LinkedEventsCredentialsView,
+)
+async def parish_save_linked_events_credentials(
+    resource_type: str,
+    resource_id: str,
+    payload: LinkedEventsCredentialsUpdate,
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    tenant: TenantConfig = ctx["tenant"]
+    await _validate_personal_service_resource(tenant, resource_type, resource_id)
+    user_id = _human_user_id(ctx["auth"])
+    api_key = (payload.api_key or "").strip()
+    if not api_key:
+        existing = await db_manager.get_user_credential(
+            tenant.id, user_id, "linked-events", resource_type, resource_id
+        )
+        api_key = existing.password if existing else ""
+    if not api_key:
+        raise HTTPException(status_code=422, detail="Linked Events API key is required.")
+    await db_manager.upsert_user_credential(
+        UserServiceCredential(
+            tenant_id=tenant.id,
+            user_id=user_id,
+            service="linked-events",
+            resource_type=resource_type,  # type: ignore[arg-type]
+            resource_id=resource_id,
+            email="",
+            password=api_key,
+        )
+    )
+    return LinkedEventsCredentialsView(
+        target_type=resource_type,  # type: ignore[arg-type]
+        resource_id=resource_id,
+        has_credentials=True,
+    )
+
+
+@router.delete(
+    "/api/v1/parish/{tenant_id}/linked-events-credentials/{resource_type}/{resource_id}"
+)
+async def parish_delete_linked_events_credentials(
+    resource_type: str,
+    resource_id: str,
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    tenant: TenantConfig = ctx["tenant"]
+    await _validate_personal_service_resource(tenant, resource_type, resource_id)
+    user_id = _human_user_id(ctx["auth"])
+    await db_manager.delete_user_credential(
+        tenant.id, user_id, "linked-events", resource_type, resource_id
+    )
+    return {"ok": True, "resource_type": resource_type, "resource_id": resource_id}
 
 
 @router.post("/api/v1/parish/{tenant_id}/targets/{target_id}/test")
@@ -582,6 +935,10 @@ async def parish_test_target(
     target = await db_manager.get_target(ctx["tenant"].id, target_id)
     if not target:
         raise HTTPException(status_code=404, detail=f"Target '{target_id}' not found.")
+    if target.target_type in ("townbase", "menoinfo", "linked-events"):
+        target = await _load_user_publishing_target(
+            ctx["tenant"], target, ctx["auth"]
+        )
     adapter = create_target_adapter(target)
     return await adapter.test_connection()
 
@@ -730,6 +1087,20 @@ async def parish_publish_event(
             continue
 
         requested_state = payload.mode_override or (ov.publish_state if ov else target.default_publish_state)
+        is_menoinfo = target.target_type in ("townbase", "menoinfo")
+        is_linked = target.target_type == "linked-events"
+        if (is_menoinfo or is_linked) and not payload.dry_run:
+            try:
+                target = await _load_user_publishing_target(tenant, target, ctx["auth"])
+            except HTTPException as exc:
+                results.append(
+                    {
+                        "target_id": target_id,
+                        "ok": False,
+                        "error": str(exc.detail),
+                    }
+                )
+                continue
         adapter = create_target_adapter(target)
         pub_state = adapter.effective_publish_state(requested_state)  # type: ignore[arg-type]
         built_payload = adapter.build_payload(event, ov, pub_state)
@@ -749,6 +1120,20 @@ async def parish_publish_event(
         action = "draft" if pub_state == "draft" else ("update" if existing_ext_id else "publish")
         now_iso = datetime.now(timezone.utc).isoformat()
         log_id = uuid.uuid4().hex[:16]
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=log_id,
+                tenant_id=tenant.id,
+                event_id=event_id,
+                target_id=target_id,
+                action=action,  # type: ignore[arg-type]
+                status="pending",
+                payload_snapshot=built_payload,
+                triggered_by=triggered_by,
+                created_at=now_iso,
+            ),
+            require_durable=True,
+        )
 
         try:
             pub_res = await adapter.publish_event(event, ov, existing_ext_id, pub_state)
@@ -778,6 +1163,25 @@ async def parish_publish_event(
                 "external_url": entry.external_url,
                 "mock_mode": bool(pub_res.get("mock_mode")),
             })
+        except asyncio.CancelledError:
+            await asyncio.shield(
+                db_manager.add_publish_log(
+                    PublishLogEntry(
+                        id=log_id,
+                        tenant_id=tenant.id,
+                        event_id=event_id,
+                        target_id=target_id,
+                        action=action,  # type: ignore[arg-type]
+                        status="failed",
+                        error_message="Publish cancelled.",
+                        payload_snapshot=built_payload,
+                        triggered_by=triggered_by,
+                        created_at=now_iso,
+                        completed_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+            raise
         except Exception as exc:
             entry = PublishLogEntry(
                 id=log_id,

@@ -93,7 +93,7 @@ def test_parish_targets_write_only_credentials_and_source_tokens():
             assert "kt-bearer-secret" not in ctx_text
             assert "parish-secret-pw" not in ctx_text
 
-            # Create Townbase/Menoinfo target with credentials
+            # Shared Townbase/Menoinfo credentials are rejected.
             tgt_res = await client.post(
                 "/api/v1/parish/srk-parish/targets",
                 json={
@@ -105,21 +105,32 @@ def test_parish_targets_write_only_credentials_and_source_tokens():
                     "credentials": {"email": "viestinta@evl.fi", "password": "tb-secret-password"},
                 },
             )
+            assert tgt_res.status_code == 400
+
+            tgt_res = await client.post(
+                "/api/v1/parish/srk-parish/targets",
+                json={
+                    "id": "menoinfo",
+                    "name": "Menoinfo (Häme)",
+                    "target_type": "townbase",
+                    "default_publish_state": "draft",
+                    "config": {"base_url": "https://hame.menoinfo.fi", "mock_mode": "always"},
+                },
+            )
             assert tgt_res.status_code == 201
             tgt_json = tgt_res.json()
-            assert tgt_json["has_credentials"] is True
-            assert "password" in tgt_json["credential_keys"]
+            assert tgt_json["has_credentials"] is False
+            assert tgt_json["credential_keys"] == []
             assert "tb-secret-password" not in json.dumps(tgt_json)
 
-            # Partial target update without password preserves existing password
+            # A later target update cannot introduce shared Menoinfo credentials.
             upd_res = await client.put(
                 "/api/v1/parish/srk-parish/targets/menoinfo",
                 json={"name": "Menoinfo Häme Updated", "credentials": {"email": "new@evl.fi"}},
             )
-            assert upd_res.status_code == 200
+            assert upd_res.status_code == 400
             stored_tgt = await db_manager.get_target("srk-parish", "menoinfo")
-            assert stored_tgt.credentials["password"] == "tb-secret-password"
-            assert stored_tgt.credentials["email"] == "new@evl.fi"
+            assert stored_tgt.credentials == {}
 
     asyncio.run(_run())
 
@@ -211,14 +222,266 @@ def test_parish_overrides_media_preview_and_multi_target_publish():
             assert pub_res.status_code == 200
             results = pub_res.json()["results"]
             assert len(results) == 2
-            assert all(r["ok"] for r in results)
+            assert next(r for r in results if r["target_id"] == "linked-events")["ok"] is False
+            assert next(r for r in results if r["target_id"] == "menoinfo")["ok"] is False
 
             # Audit log records both
             logs_res = await client.get(f"/api/v1/parish/srk-pub/publish-logs?event_id={event_id}")
             assert logs_res.status_code == 200
             logs = logs_res.json()
-            assert len(logs) == 2
-            assert {l["target_id"] for l in logs} == {"menoinfo", "linked-events"}
+            assert len(logs) == 0
+
+    asyncio.run(_run())
+
+
+def test_menoinfo_uses_only_signed_in_users_saved_credentials(monkeypatch):
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    public_jwk["kid"] = "personal-menoinfo-kid"
+
+    async def fake_fetch_jwks(issuer: str):
+        return {"keys": [public_jwk]}
+
+    monkeypatch.setattr(auth_module, "_fetch_jwks", fake_fetch_jwks)
+    monkeypatch.setenv("PARISH_OIDC_CLIENT_ID", "sieve-parish-ui")
+    monkeypatch.setenv("PARISH_OIDC_ISSUER", "https://tunnus.example.fi")
+
+    def token(sub: str, groups=None, scopes=None):
+        now = datetime.now(timezone.utc)
+        claims = {
+            "sub": sub,
+            "email": f"{sub}@example.fi",
+            "iss": "https://tunnus.example.fi",
+            "aud": "sieve-parish-ui",
+            "azp": "sieve-parish-ui",
+            "exp": now + timedelta(minutes=10),
+        }
+        if groups is not None:
+            claims["groups"] = groups
+        if scopes is not None:
+            claims["scope"] = scopes
+        return jwt.encode(
+            claims,
+            private_key,
+            algorithm="RS256",
+            headers={"kid": "personal-menoinfo-kid"},
+        )
+
+    user_one = token("person-one", ["parish/srk-personal/sieve-config"])
+    user_two = token("person-two", ["parish/srk-personal/sieve-write"])
+    service = token(
+        "menoinfo-service",
+        ["parish/srk-personal/sieve-config"],
+        "events:write",
+    )
+
+    from src.targets import LinkedEventsTargetAdapter, TownbaseTargetAdapter
+
+    used_logins = []
+    used_api_keys = []
+
+    async def capture_publish(
+        self, event, override, existing_external_id, publish_state
+    ):
+        used_logins.append(
+            (self.credentials["email"], self.credentials["password"])
+        )
+        return {
+            "external_event_id": f"mock-{len(used_logins)}",
+            "external_url": "https://hame.menoinfo.fi/event/mock",
+            "response_status": 200,
+            "mock_mode": True,
+        }
+
+    monkeypatch.setattr(TownbaseTargetAdapter, "publish_event", capture_publish)
+
+    async def capture_linked_publish(
+        self, event, override, existing_external_id, publish_state
+    ):
+        used_api_keys.append(self.credentials["api_key"])
+        return {
+            "external_event_id": f"linked-{len(used_api_keys)}",
+            "external_url": "https://events.example.fi/event/linked/",
+            "response_status": 200,
+            "mock_mode": True,
+        }
+
+    monkeypatch.setattr(
+        LinkedEventsTargetAdapter, "publish_event", capture_linked_publish
+    )
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            create = await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "srk-personal",
+                    "name": "Personal Parish",
+                    "source_type": "kirkon-tapahtumat",
+                    "base_url": "https://api.kirkontapahtumat.example.fi",
+                    "mock_mode": "always",
+                },
+            )
+            assert create.status_code == 201
+
+            headers_one = {"Authorization": f"Bearer {user_one}"}
+            headers_two = {"Authorization": f"Bearer {user_two}"}
+            target = await client.post(
+                "/api/v1/parish/srk-personal/targets",
+                headers=headers_one,
+                json={
+                    "id": "menoinfo",
+                    "name": "Menoinfo",
+                    "target_type": "townbase",
+                    "config": {
+                        "base_url": "https://hame.menoinfo.fi",
+                        "mock_mode": "always",
+                        "enforce_draft_only": True,
+                    },
+                    "credentials": {
+                        "email": "shared@example.fi",
+                        "password": "shared-secret",
+                    },
+                },
+            )
+            assert target.status_code == 400
+            target = await client.post(
+                "/api/v1/parish/srk-personal/targets",
+                headers=headers_one,
+                json={
+                    "id": "menoinfo",
+                    "name": "Menoinfo",
+                    "target_type": "townbase",
+                    "config": {
+                        "base_url": "https://hame.menoinfo.fi",
+                        "mock_mode": "always",
+                        "enforce_draft_only": True,
+                    },
+                },
+            )
+            assert target.status_code == 201
+
+            own_login = await client.put(
+                "/api/v1/parish/srk-personal/menoinfo-credentials/target/menoinfo",
+                headers=headers_one,
+                json={"email": "person-one@menoinfo.fi", "password": "person-one-secret"},
+            )
+            assert own_login.status_code == 200
+            assert "person-one-secret" not in own_login.text
+            assert "person-one@menoinfo.fi" not in own_login.text
+
+            own_view = await client.get(
+                "/api/v1/parish/srk-personal/targets", headers=headers_one
+            )
+            assert own_view.json()[0]["has_user_credentials"] is True
+            other_view = await client.get(
+                "/api/v1/parish/srk-personal/targets", headers=headers_two
+            )
+            assert other_view.json()[0]["has_user_credentials"] is False
+
+            events = await client.get(
+                "/api/v1/parish/srk-personal/events", headers=headers_one
+            )
+            event_id = events.json()["items"][0]["event"]["id"]
+            sent_one = await client.post(
+                f"/api/v1/parish/srk-personal/events/{event_id}/publish",
+                headers=headers_one,
+                json={"target_ids": ["menoinfo"], "mode_override": "published"},
+            )
+            assert sent_one.json()["results"][0]["ok"] is True
+            assert sent_one.json()["results"][0]["publish_state"] == "draft"
+            assert used_logins == [
+                ("person-one@menoinfo.fi", "person-one-secret")
+            ]
+
+            blocked_two = await client.post(
+                f"/api/v1/parish/srk-personal/events/{event_id}/publish",
+                headers=headers_two,
+                json={"target_ids": ["menoinfo"]},
+            )
+            assert blocked_two.json()["results"][0]["ok"] is False
+            assert "your own Menoinfo login" in blocked_two.json()["results"][0]["error"]
+
+            service_login = await client.put(
+                "/api/v1/parish/srk-personal/menoinfo-credentials/target/menoinfo",
+                headers={"Authorization": f"Bearer {service}"},
+                json={"email": "service@menoinfo.fi", "password": "service-secret"},
+            )
+            assert service_login.status_code == 403
+
+            save_two = await client.put(
+                "/api/v1/parish/srk-personal/menoinfo-credentials/target/menoinfo",
+                headers=headers_two,
+                json={"email": "person-two@menoinfo.fi", "password": "person-two-secret"},
+            )
+            assert save_two.status_code == 200
+            sent_two = await client.post(
+                f"/api/v1/parish/srk-personal/events/{event_id}/publish",
+                headers=headers_two,
+                json={"target_ids": ["menoinfo"]},
+            )
+            assert sent_two.json()["results"][0]["ok"] is True
+            assert used_logins[-1] == (
+                "person-two@menoinfo.fi",
+                "person-two-secret",
+            )
+
+            linked_target = await client.post(
+                "/api/v1/parish/srk-personal/targets",
+                headers=headers_one,
+                json={
+                    "id": "linked",
+                    "name": "Linked Events",
+                    "target_type": "linked-events",
+                    "config": {
+                        "base_url": "https://events.example.fi/linkedevents/v1",
+                        "mock_mode": "always",
+                    },
+                    "credentials": {"api_key": "shared-key"},
+                },
+            )
+            assert linked_target.status_code == 400
+            linked_target = await client.post(
+                "/api/v1/parish/srk-personal/targets",
+                headers=headers_one,
+                json={
+                    "id": "linked",
+                    "name": "Linked Events",
+                    "target_type": "linked-events",
+                    "config": {
+                        "base_url": "https://events.example.fi/linkedevents/v1",
+                        "mock_mode": "always",
+                    },
+                },
+            )
+            assert linked_target.status_code == 201
+            save_linked_one = await client.put(
+                "/api/v1/parish/srk-personal/linked-events-credentials/target/linked",
+                headers=headers_one,
+                json={"api_key": "person-one-api-key"},
+            )
+            assert save_linked_one.status_code == 200
+            assert "person-one-api-key" not in save_linked_one.text
+            blocked_linked_two = await client.post(
+                f"/api/v1/parish/srk-personal/events/{event_id}/publish",
+                headers=headers_two,
+                json={"target_ids": ["linked"]},
+            )
+            assert blocked_linked_two.json()["results"][0]["ok"] is False
+            assert "Linked Events API key" in blocked_linked_two.json()["results"][0]["error"]
+            sent_linked_one = await client.post(
+                f"/api/v1/parish/srk-personal/events/{event_id}/publish",
+                headers=headers_one,
+                json={"target_ids": ["linked"]},
+            )
+            assert sent_linked_one.json()["results"][0]["ok"] is True
+            assert used_api_keys == ["person-one-api-key"]
+            service_linked = await client.put(
+                "/api/v1/parish/srk-personal/linked-events-credentials/target/linked",
+                headers={"Authorization": f"Bearer {service}"},
+                json={"api_key": "service-api-key"},
+            )
+            assert service_linked.status_code == 403
 
     asyncio.run(_run())
 
@@ -377,18 +640,15 @@ def test_enforce_draft_only_overrides_publish_mode_and_returns_link():
             assert prev.json()["enforce_draft_only"] is True
             assert prev.json()["payload"]["saveAsDraft"] is True
 
-            # Publish with mode_override="published" must still force draft and return external_url
+            # Local/unbound sending cannot use shared or mock credentials.
             pub = await client.post(
                 f"/api/v1/parish/srk-draft/events/{ev_id}/publish",
                 json={"target_ids": ["menoinfo"], "mode_override": "published"},
             )
             assert pub.status_code == 200
             res = pub.json()["results"][0]
-            assert res["ok"] is True
-            assert res["action"] == "draft"
-            assert res["publish_state"] == "draft"
-            assert res["enforce_draft_only"] is True
-            assert res["external_url"].startswith("https://hame.menoinfo.fi/fi-FI/event/")
+            assert res["ok"] is False
+            assert "signed-in human" in res["error"]
 
     asyncio.run(_run())
 

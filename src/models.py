@@ -577,8 +577,42 @@ class PublishTargetView(BaseModel):
     config: Dict[str, Any] = Field(default_factory=dict)
     has_credentials: bool = False
     credential_keys: List[str] = Field(default_factory=list)
+    has_user_credentials: bool = False
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+
+
+class UserServiceCredential(BaseModel):
+    tenant_id: str
+    user_id: str
+    service: Literal["menoinfo", "linked-events"] = "menoinfo"
+    resource_type: Literal["target", "source"]
+    resource_id: str
+    email: str
+    password: str
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class MenoinfoCredentialsUpdate(BaseModel):
+    email: Optional[str] = None
+    password: Optional[str] = None
+
+
+class MenoinfoCredentialsView(BaseModel):
+    target_type: Literal["target", "source"]
+    resource_id: str
+    has_credentials: bool = False
+
+
+class LinkedEventsCredentialsUpdate(BaseModel):
+    api_key: Optional[str] = None
+
+
+class LinkedEventsCredentialsView(BaseModel):
+    target_type: Literal["target", "source"]
+    resource_id: str
+    has_credentials: bool = False
 
 
 class EventTargetOverride(BaseModel):

@@ -559,22 +559,19 @@ def test_legacy_tenant_update_with_sources_keeps_legacy_secret_by_id():
     asyncio.run(_run())
 
 
-def test_linked_events_api_key_masked_and_kept_per_source():
+def test_linked_events_shared_api_key_is_rejected_per_source():
     async def _run():
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             body = {"id": "le1", "name": "LE", "base_url": "https://x.fi", "mock_mode": "always", "sources": [
                 {"id": "le", "type": "linked-events", "base_url": "https://le.example.fi/v1",
                  "source_config": {"publisher": "org:1", "api_key": "super-secret-key"}}]}
             r = await c.post("/api/v1/admin/tenants", json=body)
+            assert r.status_code == 400
+            assert "human user" in r.text
+
+            body["sources"][0]["source_config"] = {"publisher": "org:1"}
+            r = await c.post("/api/v1/admin/tenants", json=body)
             assert r.status_code == 201, r.text
-            cfg = r.json()["sources"][0]["source_config"]
-            assert cfg["api_key"] != "super-secret-key" and cfg["has_api_key"] is True
-            # PUT echoing the masked value or empty keeps the stored key
-            for echoed in (cfg["api_key"], ""):
-                body["sources"][0]["source_config"] = {"publisher": "org:1", "api_key": echoed}
-                r = await c.put("/api/v1/admin/tenants/le1", json={"sources": body["sources"]})
-                assert r.status_code == 200, r.text
-            stored = await db_manager.get_tenant("le1")
-            assert stored.sources[0].source_config["api_key"] == "super-secret-key"
+            assert "api_key" not in r.json()["sources"][0]["source_config"]
 
     asyncio.run(_run())

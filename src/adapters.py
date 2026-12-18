@@ -353,7 +353,7 @@ class LinkedEventsAdapter(EventSourceAdapter):
     Adapter for any Linked Events instance (Helsinki's linkedevents API or a fork such as
     Tavastia Events). Each tenant brings its own base URL and source_config:
       publisher       (required) organisation id on that instance; reads are filtered to it
-      api_key         (optional) write key, sent in api_key_header
+      api_key         personal write key, injected only for a human-bound send
       api_key_header  (optional, default "apikey")
       data_source     (optional, default "sieve") used for created events
       language        (optional, default "fi")
@@ -431,9 +431,23 @@ class LinkedEventsAdapter(EventSourceAdapter):
         )
 
     async def create_upstream_event(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        if not (
+            self.source_config.get("_human_credential_bound")
+            and self.source_config.get("api_key")
+        ):
+            raise PermissionError(
+                "Linked Events sending requires a signed-in human user's saved API key."
+            )
         return await self._client.create_event(body)
 
     async def update_upstream_event(self, event_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        if not (
+            self.source_config.get("_human_credential_bound")
+            and self.source_config.get("api_key")
+        ):
+            raise PermissionError(
+                "Linked Events sending requires a signed-in human user's saved API key."
+            )
         return await self._client.update_event(event_id, body)
 
     async def fetch_main_groups(self) -> List[Dict[str, str]]:
@@ -528,7 +542,12 @@ class MenoinfoAdapter(EventSourceAdapter):
 
     @property
     def is_write_configured(self) -> bool:
-        return bool(self.base_url and self.email and self.password)
+        return bool(
+            self.base_url
+            and self.email
+            and self.password
+            and self.source_config.get("_human_credential_bound")
+        )
 
     def _query_params(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"lang": self.lang, "country": self.country}
@@ -749,13 +768,17 @@ class MenoinfoAdapter(EventSourceAdapter):
             "locations": locations,
             "event": event_obj,
         }
-        if payload.email or self.email:
-            body["email"] = payload.email or self.email
+        if payload.email:
+            body["email"] = payload.email
         if payload.link_url:
             body["links"] = [{"name": payload.title, "url": payload.link_url}]
         return body
 
     async def create_event(self, payload: EventCreateRequest) -> EventCreateResult:
+        if not bool(self.source_config.get("_human_credential_bound")):
+            raise PermissionError(
+                "Menoinfo sending requires a signed-in human user's saved credentials."
+            )
         if bool(self.source_config.get("enforce_draft_only")):
             save_as_draft = True
         else:

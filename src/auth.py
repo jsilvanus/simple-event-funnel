@@ -541,6 +541,21 @@ async def authenticate_parish_staff(
                     f"Insufficient parish permissions: requires 'sieve-{required_level}' (have 'sieve-{role}')."
                 )
 
+            raw_scope = claims.get("scope", "")
+            scopes = raw_scope.split() if isinstance(raw_scope, str) else list(raw_scope or [])
+            is_service = bool({"events:read", "events:write"}.intersection(scopes))
+            token_client_id = str(claims.get("azp") or claims.get("client_id") or "")
+            aud = claims.get("aud")
+            aud_contains_client = (
+                (isinstance(aud, str) and aud == client_id)
+                or (isinstance(aud, list) and client_id in aud)
+            )
+            has_interactive_assertion = bool(
+                claims.get("auth_time") or claims.get("amr") or claims.get("acr")
+            )
+            issued_to_interactive_client = token_client_id == client_id or (
+                aud_contains_client and has_interactive_assertion
+            )
             return {
                 "auth_required": True,
                 "authenticated": True,
@@ -552,6 +567,13 @@ async def authenticate_parish_staff(
                     "email": claims.get("email"),
                     "name": claims.get("name"),
                     "groups": groups,
+                    "scopes": scopes,
+                    "is_service": is_service,
+                    "is_human": (
+                        bool(claims.get("email"))
+                        and issued_to_interactive_client
+                        and not is_service
+                    ),
                     "tenant_id": tenant.id,
                 },
             }

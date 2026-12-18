@@ -1,9 +1,13 @@
 import os
 import json
 import logging
+import base64
+import hashlib
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any, Tuple
 from zoneinfo import ZoneInfo
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from .models import (
     MapsConfig,
@@ -17,6 +21,7 @@ from .models import (
     SlideSnippets,
     RoomReservation,
     TenantConfig,
+    UserServiceCredential,
 )
 from .katrina_client import (
     KATRINA_BASE_URL,
@@ -27,6 +32,47 @@ from .katrina_client import (
 
 logger = logging.getLogger("simple-event-funnel.database")
 HELSINKI_TZ = ZoneInfo("Europe/Helsinki")
+ENCRYPTED_CREDENTIAL_PREFIX = "fernet:"
+
+
+def _credential_cipher() -> Optional[Fernet]:
+    key_material = (
+        os.getenv("PUBLISHING_CREDENTIALS_KEY", "").strip()
+        or os.getenv("MENOINFO_CREDENTIALS_KEY", "").strip()
+    )
+    if not key_material:
+        return None
+    key = base64.urlsafe_b64encode(hashlib.sha256(key_material.encode("utf-8")).digest())
+    return Fernet(key)
+
+
+def _encrypt_user_password(password: str, persistent: bool) -> str:
+    cipher = _credential_cipher()
+    if cipher is None:
+        if persistent:
+            raise RuntimeError(
+                "MENOINFO_CREDENTIALS_KEY is required to save Menoinfo passwords in PostgreSQL."
+            )
+        return password
+    return ENCRYPTED_CREDENTIAL_PREFIX + cipher.encrypt(password.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_user_password(stored: str) -> str:
+    if not stored.startswith(ENCRYPTED_CREDENTIAL_PREFIX):
+        return stored
+    cipher = _credential_cipher()
+    if cipher is None:
+        raise RuntimeError(
+            "MENOINFO_CREDENTIALS_KEY is required to read saved Menoinfo passwords."
+        )
+    try:
+        return cipher.decrypt(
+            stored[len(ENCRYPTED_CREDENTIAL_PREFIX):].encode("ascii")
+        ).decode("utf-8")
+    except InvalidToken as exc:
+        raise RuntimeError(
+            "Saved Menoinfo password cannot be decrypted with MENOINFO_CREDENTIALS_KEY."
+        ) from exc
 
 # Try to import asyncpg
 try:
@@ -56,6 +102,10 @@ class DatabaseManager:
         self._memory_overrides: Dict[str, Dict[Tuple[str, str], EventTargetOverride]] = {}
         self._memory_publish_logs: Dict[str, List[PublishLogEntry]] = {}
         self._memory_media: Dict[str, MediaAsset] = {}
+        self.allow_ephemeral_publish_audit: bool = False
+        self._memory_user_credentials: Dict[
+            Tuple[str, str, str, str, str], UserServiceCredential
+        ] = {}
 
     def _resolve_dsn(self) -> Optional[str]:
         database_url = os.getenv("DATABASE_URL", "").strip()
@@ -253,6 +303,21 @@ class DatabaseManager:
             created_by TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        CREATE TABLE IF NOT EXISTS sieve_user_service_credentials (
+            tenant_id VARCHAR(64) NOT NULL,
+            user_id TEXT NOT NULL,
+            service VARCHAR(32) NOT NULL,
+            resource_type VARCHAR(16) NOT NULL,
+            resource_id VARCHAR(64) NOT NULL,
+            email TEXT NOT NULL,
+            password TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, user_id, service, resource_type, resource_id),
+            CHECK (service IN ('menoinfo', 'linked-events')),
+            CHECK (resource_type IN ('target', 'source'))
+        );
         """
         migration_query = """
         ALTER TABLE katrina_tenants
@@ -275,6 +340,63 @@ class DatabaseManager:
             ADD COLUMN IF NOT EXISTS staff_groups JSONB NOT NULL DEFAULT '[]';
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS mcp_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+        UPDATE sieve_publish_targets
+            SET credentials = '{}'::jsonb,
+                config = config - 'email' - 'password' - '_human_credential_bound'
+            WHERE target_type IN ('townbase', 'menoinfo');
+        UPDATE sieve_publish_targets
+            SET credentials = '{}'::jsonb,
+                config = config - 'api_key' - '_human_credential_bound'
+            WHERE target_type = 'linked-events';
+        UPDATE katrina_tenants
+            SET source_config = source_config - 'email' - 'password'
+            WHERE source_type IN ('townbase', 'menoinfo');
+        UPDATE katrina_tenants
+            SET source_config = source_config - 'api_key' - '_human_credential_bound'
+            WHERE source_type = 'linked-events';
+        UPDATE katrina_tenants
+            SET sources = (
+                SELECT COALESCE(
+                    jsonb_agg(
+                        CASE
+                            WHEN item->>'type' IN ('townbase', 'menoinfo', 'linked-events') THEN
+                                item || jsonb_build_object(
+                                    'source_config',
+                                    COALESCE(item->'source_config', '{}'::jsonb)
+                                        - 'email' - 'password' - 'api_key' - '_human_credential_bound'
+                                )
+                            ELSE item
+                        END
+                    ),
+                    '[]'::jsonb
+                )
+                FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(sources) = 'array'
+                         THEN sources ELSE '[]'::jsonb END
+                ) AS item
+            )
+            WHERE jsonb_typeof(sources) = 'array';
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'sieve_user_service_credentials_service_check'
+            ) THEN
+                ALTER TABLE sieve_user_service_credentials
+                    DROP CONSTRAINT sieve_user_service_credentials_service_check;
+            END IF;
+        END $$;
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'sieve_user_service_credentials_service_allowed'
+            ) THEN
+                ALTER TABLE sieve_user_service_credentials
+                    ADD CONSTRAINT sieve_user_service_credentials_service_allowed
+                    CHECK (service IN ('menoinfo', 'linked-events'));
+            END IF;
+        END $$;
         ALTER TABLE katrina_events_cache
             ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64) NOT NULL DEFAULT 'riihimaki';
         DO $$
@@ -842,6 +964,180 @@ class DatabaseManager:
     # --- Publish Targets, Event Overrides, Publish Logs & Media Assets ---
 
     @staticmethod
+    def _row_to_user_credential(row: Any) -> UserServiceCredential:
+        return UserServiceCredential(
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            service=row["service"],
+            resource_type=row["resource_type"],
+            resource_id=row["resource_id"],
+            email=row["email"],
+            password=_decrypt_user_password(row["password"]),
+            created_at=row["created_at"].isoformat() if row["created_at"] else None,
+            updated_at=row["updated_at"].isoformat() if row["updated_at"] else None,
+        )
+
+    async def get_user_credential(
+        self,
+        tenant_id: str,
+        user_id: str,
+        service: str,
+        resource_type: str,
+        resource_id: str,
+    ) -> Optional[UserServiceCredential]:
+        key = (tenant_id, user_id, service, resource_type, resource_id)
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT * FROM sieve_user_service_credentials
+                        WHERE tenant_id = $1 AND user_id = $2 AND service = $3
+                          AND resource_type = $4 AND resource_id = $5;
+                        """,
+                        tenant_id,
+                        user_id,
+                        service,
+                        resource_type,
+                        resource_id,
+                    )
+                    if row:
+                        return self._row_to_user_credential(row)
+                    return None
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Error fetching per-user credential for tenant=%s: %s", tenant_id, exc)
+                raise RuntimeError("Could not securely read user credentials.") from exc
+        return self._memory_user_credentials.get(key)
+
+    async def upsert_user_credential(
+        self, credential: UserServiceCredential
+    ) -> UserServiceCredential:
+        now = datetime.now(timezone.utc)
+        normalized = credential.model_copy(
+            update={
+                "created_at": credential.created_at or now.isoformat(),
+                "updated_at": now.isoformat(),
+            }
+        )
+        key = (
+            normalized.tenant_id,
+            normalized.user_id,
+            normalized.service,
+            normalized.resource_type,
+            normalized.resource_id,
+        )
+        if not (self.is_connected and self.pool):
+            self._memory_user_credentials[key] = normalized
+        if self.is_connected and self.pool:
+            try:
+                encrypted_password = _encrypt_user_password(
+                    normalized.password, persistent=True
+                )
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        """
+                        INSERT INTO sieve_user_service_credentials (
+                            tenant_id, user_id, service, resource_type, resource_id,
+                            email, password, created_at, updated_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                        ON CONFLICT (tenant_id, user_id, service, resource_type, resource_id)
+                        DO UPDATE SET email = EXCLUDED.email, password = EXCLUDED.password,
+                                      updated_at = EXCLUDED.updated_at
+                        RETURNING *;
+                        """,
+                        normalized.tenant_id,
+                        normalized.user_id,
+                        normalized.service,
+                        normalized.resource_type,
+                        normalized.resource_id,
+                        normalized.email,
+                        encrypted_password,
+                        now,
+                        now,
+                    )
+                    if row:
+                        return self._row_to_user_credential(row)
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error(
+                    "Error saving per-user credential for tenant=%s: %s",
+                    normalized.tenant_id,
+                    exc,
+                )
+                raise RuntimeError(f"Could not securely save user credentials: {exc}") from exc
+        return normalized
+
+    async def delete_user_credential(
+        self,
+        tenant_id: str,
+        user_id: str,
+        service: str,
+        resource_type: str,
+        resource_id: str,
+    ) -> bool:
+        key = (tenant_id, user_id, service, resource_type, resource_id)
+        removed = self._memory_user_credentials.pop(key, None) is not None
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    result = await conn.execute(
+                        """
+                        DELETE FROM sieve_user_service_credentials
+                        WHERE tenant_id = $1 AND user_id = $2 AND service = $3
+                          AND resource_type = $4 AND resource_id = $5;
+                        """,
+                        tenant_id,
+                        user_id,
+                        service,
+                        resource_type,
+                        resource_id,
+                    )
+                    return result.endswith("1") or removed
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Error deleting per-user credential for tenant=%s: %s", tenant_id, exc)
+                raise RuntimeError("Could not delete user credentials securely.") from exc
+        return removed
+
+    async def delete_user_credentials_for_resource(
+        self,
+        tenant_id: str,
+        service: str,
+        resource_type: str,
+        resource_id: str,
+    ) -> None:
+        for key in list(self._memory_user_credentials):
+            if key[0] == tenant_id and key[2:] == (
+                service,
+                resource_type,
+                resource_id,
+            ):
+                del self._memory_user_credentials[key]
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        DELETE FROM sieve_user_service_credentials
+                        WHERE tenant_id = $1 AND service = $2
+                          AND resource_type = $3 AND resource_id = $4;
+                        """,
+                        tenant_id,
+                        service,
+                        resource_type,
+                        resource_id,
+                    )
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error(
+                    "Error deleting resource credentials for tenant=%s: %s",
+                    tenant_id,
+                    exc,
+                )
+                raise RuntimeError("Could not delete resource credentials securely.") from exc
+
+    @staticmethod
     def _parse_json_field(val: Any, default: Any) -> Any:
         if val is None:
             return default
@@ -1126,8 +1422,17 @@ class DatabaseManager:
             completed_at=row["completed_at"].isoformat() if row["completed_at"] else None,
         )
 
-    async def add_publish_log(self, entry: PublishLogEntry) -> PublishLogEntry:
-        self._memory_publish_logs.setdefault(entry.tenant_id, []).insert(0, entry)
+    async def add_publish_log(
+        self, entry: PublishLogEntry, require_durable: bool = False
+    ) -> PublishLogEntry:
+        if (
+            require_durable
+            and not (self.is_connected and self.pool)
+            and not self.allow_ephemeral_publish_audit
+        ):
+            raise RuntimeError(
+                "A durable PostgreSQL audit store is required before publishing."
+            )
         if self.is_connected and self.pool:
             try:
                 created_dt = datetime.fromisoformat(entry.created_at) if entry.created_at else datetime.now(timezone.utc)
@@ -1139,7 +1444,17 @@ class DatabaseManager:
                             id, tenant_id, event_id, target_id, action, status,
                             external_event_id, external_url, response_status, error_message,
                             payload_snapshot, triggered_by, created_at, completed_at
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14);
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14)
+                        ON CONFLICT (id) DO UPDATE SET
+                            action = EXCLUDED.action,
+                            status = EXCLUDED.status,
+                            external_event_id = EXCLUDED.external_event_id,
+                            external_url = EXCLUDED.external_url,
+                            response_status = EXCLUDED.response_status,
+                            error_message = EXCLUDED.error_message,
+                            payload_snapshot = EXCLUDED.payload_snapshot,
+                            triggered_by = EXCLUDED.triggered_by,
+                            completed_at = EXCLUDED.completed_at;
                         """,
                         entry.id,
                         entry.tenant_id,
@@ -1158,6 +1473,11 @@ class DatabaseManager:
                     )
             except Exception as exc:
                 self.last_error = str(exc)
+                logger.error("Error persisting publish audit entry %s: %s", entry.id, exc)
+                raise RuntimeError("Could not persist publish audit entry.") from exc
+        entries = self._memory_publish_logs.setdefault(entry.tenant_id, [])
+        entries[:] = [item for item in entries if item.id != entry.id]
+        entries.insert(0, entry)
         return entry
 
     async def list_publish_logs(

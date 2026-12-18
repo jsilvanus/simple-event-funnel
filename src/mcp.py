@@ -4,6 +4,7 @@ import hmac
 import json
 import uuid
 import logging
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -117,11 +118,32 @@ async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
         is_superuser = (not is_anon) and (
             "admin" in roles or auth_module._has_global_sieve_admin_group(groups)
         )
+        interactive_clients = {
+            client_id
+            for client_id in (
+                os.getenv("PARISH_OIDC_CLIENT_ID", "").strip(),
+                os.getenv("ADMIN_OIDC_CLIENT_ID", "").strip(),
+            )
+            if client_id
+        }
+        token_client_id = str(claims.get("azp") or claims.get("client_id") or "")
+        aud = claims.get("aud")
+        aud_values = [aud] if isinstance(aud, str) else (aud if isinstance(aud, list) else [])
+        has_interactive_assertion = bool(
+            claims.get("auth_time") or claims.get("amr") or claims.get("acr")
+        )
+        issued_to_interactive_client = token_client_id in interactive_clients or (
+            has_interactive_assertion
+            and bool(set(aud_values).intersection(interactive_clients))
+        )
 
         return {
             "authenticated": True,
             "is_anonymous": is_anon,
             "is_staff": not is_anon,
+            "is_human": (not is_anon) and issued_to_interactive_client and bool(claims.get("email")) and not {
+                "events:read", "events:write"
+            }.intersection(scopes),
             "is_superuser": is_superuser,
             "sub": claims.get("sub"),
             "email": None if is_anon else claims.get("email"),
@@ -564,7 +586,16 @@ def _source_as_tenant(tenant_cfg: TenantConfig, src: SourceConfig) -> TenantConf
 
 
 def _to_safe_target_view(t: PublishTargetConfig) -> Dict[str, Any]:
-    creds = {k: v for k, v in (t.credentials or {}).items() if v is not None and str(v) != ""}
+    is_personal = t.target_type in ("townbase", "menoinfo", "linked-events")
+    creds = (
+        {}
+        if is_personal
+        else {k: v for k, v in (t.credentials or {}).items() if v is not None and str(v) != ""}
+    )
+    safe_config = dict(t.config or {})
+    if is_personal:
+        for key in ("email", "password", "api_key", "_human_credential_bound"):
+            safe_config.pop(key, None)
     return {
         "id": t.id,
         "tenant_id": t.tenant_id,
@@ -573,7 +604,7 @@ def _to_safe_target_view(t: PublishTargetConfig) -> Dict[str, Any]:
         "enabled": t.enabled,
         "default_publish_state": t.default_publish_state,
         "enforce_draft_only": bool((t.config or {}).get("enforce_draft_only")),
-        "config": dict(t.config or {}),
+        "config": safe_config,
         "has_credentials": bool(creds),
         "credential_keys": sorted(creds.keys()),
         "created_at": t.created_at,
@@ -583,6 +614,53 @@ def _to_safe_target_view(t: PublishTargetConfig) -> Dict[str, Any]:
 
 def _actor_from_auth(auth_ctx: Dict[str, Any]) -> str:
     return str(auth_ctx.get("email") or auth_ctx.get("sub") or "mcp")
+
+
+def _human_mcp_user_id(auth_ctx: Dict[str, Any]) -> Optional[str]:
+    user_id = str(auth_ctx.get("sub") or "").strip()
+    groups = list(auth_ctx.get("groups") or [])
+    scopes = set(auth_ctx.get("scopes") or [])
+    if (
+        not auth_ctx.get("authenticated")
+        or auth_ctx.get("is_anonymous")
+        or not auth_ctx.get("is_staff")
+        or not auth_ctx.get("is_human")
+        or not user_id
+        or not groups
+        or scopes.intersection({"events:read", "events:write"})
+    ):
+        return None
+    return user_id
+
+
+async def _personal_target_for_human(
+    tenant_cfg: TenantConfig,
+    target: PublishTargetConfig,
+    auth_ctx: Dict[str, Any],
+) -> PublishTargetConfig:
+    user_id = _human_mcp_user_id(auth_ctx)
+    if not user_id:
+        raise PermissionError("Menoinfo sending requires a signed-in human Tunnus user.")
+    service = "linked-events" if target.target_type == "linked-events" else "menoinfo"
+    credential = await db_manager.get_user_credential(
+        tenant_cfg.id, user_id, service, "target", target.id
+    )
+    if not credential or not credential.password:
+        label = "Linked Events API key" if service == "linked-events" else "Menoinfo login"
+        raise ValueError(
+            f"Save your own {label} for target '{target.id}' before sending."
+        )
+    credentials = (
+        {"api_key": credential.password}
+        if service == "linked-events"
+        else {"email": credential.email, "password": credential.password}
+    )
+    return target.model_copy(
+        update={
+            "credentials": credentials,
+            "config": {**(target.config or {}), "_human_credential_bound": True},
+        }
+    )
 
 
 async def _find_event_across_sources(
@@ -875,13 +953,19 @@ async def _execute_tool(
         })
 
     if name == "create_menoinfo_event":
-        return await _handle_create_menoinfo_event(tenant_cfg, args, _actor_from_auth(auth_ctx))
+        return await _handle_create_menoinfo_event(
+            tenant_cfg, args, _actor_from_auth(auth_ctx), auth_ctx
+        )
 
     if name == "create_linked_event":
-        return await _handle_create_linked_event(tenant_cfg, args, _actor_from_auth(auth_ctx))
+        return await _handle_create_linked_event(
+            tenant_cfg, args, _actor_from_auth(auth_ctx), auth_ctx
+        )
 
     if name == "publish_event_to_targets":
-        return await _handle_publish_event_to_targets(tenant_cfg, args, get_events_fn, _actor_from_auth(auth_ctx))
+        return await _handle_publish_event_to_targets(
+            tenant_cfg, args, get_events_fn, _actor_from_auth(auth_ctx), auth_ctx
+        )
 
     if name == "sync_tenant":
         try:
@@ -1001,12 +1085,20 @@ async def _publish_event_to_target(
     actor: str,
     mode_override: Optional[str] = None,
     dry_run: bool = False,
+    auth_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     ov = await db_manager.get_override(tenant_cfg.id, event.id, target.id)
     if ov and not ov.included:
         return {"target_id": target.id, "ok": False, "skipped": True, "error": "Event is excluded for this target."}
 
     requested_state = mode_override or (ov.publish_state if ov else target.default_publish_state)
+    if target.target_type in ("townbase", "menoinfo", "linked-events") and not dry_run:
+        try:
+            target = await _personal_target_for_human(
+                tenant_cfg, target, auth_ctx or {}
+            )
+        except (PermissionError, ValueError) as exc:
+            return {"target_id": target.id, "ok": False, "error": str(exc)}
     adapter = create_target_adapter(target)
     pub_state = adapter.effective_publish_state(requested_state)  # type: ignore[arg-type]
     built_payload = adapter.build_payload(event, ov, pub_state)
@@ -1028,6 +1120,20 @@ async def _publish_event_to_target(
     action = "draft" if pub_state == "draft" else ("update" if existing_ext_id else "publish")
     now_iso = datetime.now(timezone.utc).isoformat()
     log_id = uuid.uuid4().hex[:16]
+    await db_manager.add_publish_log(
+        PublishLogEntry(
+            id=log_id,
+            tenant_id=tenant_cfg.id,
+            event_id=event.id,
+            target_id=target.id,
+            action=action,  # type: ignore[arg-type]
+            status="pending",
+            payload_snapshot=built_payload,
+            triggered_by=actor,
+            created_at=now_iso,
+        ),
+        require_durable=True,
+    )
 
     try:
         pub_res = await adapter.publish_event(event, ov, existing_ext_id, pub_state)
@@ -1057,6 +1163,25 @@ async def _publish_event_to_target(
             "external_url": entry.external_url,
             "mock_mode": bool(pub_res.get("mock_mode")),
         }
+    except asyncio.CancelledError:
+        await asyncio.shield(
+            db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=log_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=event.id,
+                    target_id=target.id,
+                    action=action,  # type: ignore[arg-type]
+                    status="failed",
+                    error_message="Publish cancelled.",
+                    payload_snapshot=built_payload,
+                    triggered_by=actor,
+                    created_at=now_iso,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                )
+            )
+        )
+        raise
     except Exception as exc:
         entry = PublishLogEntry(
             id=log_id,
@@ -1084,6 +1209,7 @@ async def _handle_create_menoinfo_event(
     tenant_cfg: TenantConfig,
     args: Dict[str, Any],
     actor: str,
+    auth_ctx: Dict[str, Any],
 ) -> Dict[str, Any]:
     title = str(args.get("title") or "").strip()
     start_time = str(args.get("start_time") or "").strip()
@@ -1113,7 +1239,14 @@ async def _handle_create_menoinfo_event(
             )
             save_as_draft = args.get("save_as_draft")
             mode_override = "draft" if save_as_draft is True else ("published" if save_as_draft is False else None)
-            res = await _publish_event_to_target(tenant_cfg, ev, target, actor, mode_override=mode_override)
+            res = await _publish_event_to_target(
+                tenant_cfg,
+                ev,
+                target,
+                actor,
+                mode_override=mode_override,
+                auth_ctx=auth_ctx,
+            )
             if not res.get("ok"):
                 return _err_result(str(res.get("error") or "Menoinfo publish failed."))
             return _ok_result({
@@ -1135,7 +1268,18 @@ async def _handle_create_menoinfo_event(
     if src is None:
         return _err_result(f"No enabled Menoinfo/Townbase target or source is configured for tenant '{tenant_cfg.id}'.")
 
+    audit_event_id = f"mcp-source-create-{uuid.uuid4().hex[:16]}"
+    audit_log_id = uuid.uuid4().hex[:16]
+    req: Optional[EventCreateRequest] = None
     try:
+        user_id = _human_mcp_user_id(auth_ctx)
+        if not user_id:
+            raise PermissionError("Menoinfo sending requires a signed-in human Tunnus user.")
+        credential = await db_manager.get_user_credential(
+            tenant_cfg.id, user_id, "menoinfo", "source", src.id
+        )
+        if not credential or not credential.email or not credential.password:
+            raise ValueError(f"Save your own Menoinfo login for source '{src.id}' before sending.")
         req = EventCreateRequest(
             title=title,
             start_time=start_time,
@@ -1153,10 +1297,89 @@ async def _handle_create_menoinfo_event(
             email=args.get("email"),
             save_as_draft=args.get("save_as_draft"),
         )
-        adapter = create_adapter(_source_as_tenant(tenant_cfg, src))
+        source_tenant = _source_as_tenant(tenant_cfg, src)
+        source_tenant = source_tenant.model_copy(
+            update={
+                "source_config": {
+                    **(source_tenant.source_config or {}),
+                    "email": credential.email,
+                    "password": credential.password,
+                    "_human_credential_bound": True,
+                }
+            }
+        )
+        adapter = create_adapter(source_tenant)
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_log_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{src.id}",
+                action="draft" if req.save_as_draft else "publish",
+                status="pending",
+                payload_snapshot=req.model_dump(mode="json"),
+                triggered_by=actor,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            ),
+            require_durable=True,
+        )
         res = await adapter.create_event(req)
+        now = datetime.now(timezone.utc).isoformat()
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_log_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{src.id}",
+                action="draft" if res.save_as_draft else "publish",
+                status="success",
+                external_event_id=res.external_id,
+                external_url=res.external_url,
+                payload_snapshot=req.model_dump(mode="json"),
+                triggered_by=actor,
+                created_at=now,
+                completed_at=now,
+            )
+        )
         return _ok_result({"mode": "source", "source_id": src.id, **res.model_dump()})
+    except asyncio.CancelledError:
+        if req is not None:
+            await asyncio.shield(
+                db_manager.add_publish_log(
+                    PublishLogEntry(
+                        id=audit_log_id,
+                        tenant_id=tenant_cfg.id,
+                        event_id=audit_event_id,
+                        target_id=f"source:{src.id}",
+                        action="publish",
+                        status="failed",
+                        error_message="Publish cancelled.",
+                        payload_snapshot=req.model_dump(mode="json"),
+                        triggered_by=actor,
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                        completed_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+        raise
     except Exception as exc:
+        if req is not None:
+            now = datetime.now(timezone.utc).isoformat()
+            await db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_log_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=audit_event_id,
+                    target_id=f"source:{src.id}",
+                    action="publish",
+                    status="failed",
+                    error_message=str(exc),
+                    payload_snapshot=req.model_dump(mode="json"),
+                    triggered_by=actor,
+                    created_at=now,
+                    completed_at=now,
+                )
+            )
         return _err_result(f"Menoinfo event creation failed: {exc}")
 
 
@@ -1164,6 +1387,7 @@ async def _handle_create_linked_event(
     tenant_cfg: TenantConfig,
     args: Dict[str, Any],
     actor: str,
+    auth_ctx: Dict[str, Any],
 ) -> Dict[str, Any]:
     name_val = str(args.get("name") or "").strip()
     start_time = str(args.get("start_time") or "").strip()
@@ -1197,7 +1421,14 @@ async def _handle_create_linked_event(
             )
             save_as_draft = args.get("save_as_draft")
             mode_override = "draft" if save_as_draft is True else ("published" if save_as_draft is False else None)
-            res = await _publish_event_to_target(tenant_cfg, ev, target, actor, mode_override=mode_override)
+            res = await _publish_event_to_target(
+                tenant_cfg,
+                ev,
+                target,
+                actor,
+                mode_override=mode_override,
+                auth_ctx=auth_ctx,
+            )
             if not res.get("ok"):
                 return _err_result(str(res.get("error") or "Linked Events publish failed."))
             return _ok_result({
@@ -1218,7 +1449,20 @@ async def _handle_create_linked_event(
     if src is None:
         return _err_result(f"No enabled Linked Events target or source is configured for tenant '{tenant_cfg.id}'.")
 
+    audit_event_id = f"mcp-linked-source-{uuid.uuid4().hex[:16]}"
+    audit_log_id = uuid.uuid4().hex[:16]
+    body: Optional[Dict[str, Any]] = None
     try:
+        user_id = _human_mcp_user_id(auth_ctx)
+        if not user_id:
+            raise PermissionError("Linked Events sending requires a signed-in human Tunnus user.")
+        credential = await db_manager.get_user_credential(
+            tenant_cfg.id, user_id, "linked-events", "source", src.id
+        )
+        if not credential or not credential.password:
+            raise ValueError(
+                f"Save your own Linked Events API key for source '{src.id}' before sending."
+            )
         write_req = LinkedEventWrite(
             name=name_val,
             start_time=start_time,  # type: ignore[arg-type]
@@ -1229,14 +1473,54 @@ async def _handle_create_linked_event(
             keyword_ids=list(args.get("keyword_ids") or []),
             local_id=args.get("local_id"),
         )
-        adapter = create_adapter(_source_as_tenant(tenant_cfg, src))
+        source_tenant = _source_as_tenant(tenant_cfg, src).model_copy(
+            update={
+                "source_config": {
+                    **(src.source_config or {}),
+                    "api_key": credential.password,
+                    "_human_credential_bound": True,
+                }
+            }
+        )
+        adapter = create_adapter(source_tenant)
         body = adapter.prepare_body(write_req)
         enforce_draft = bool((src.source_config or {}).get("enforce_draft_only"))
         if enforce_draft or args.get("save_as_draft") is True:
             body["publication_status"] = "draft"
         elif args.get("save_as_draft") is False:
             body["publication_status"] = "public"
+        now = datetime.now(timezone.utc).isoformat()
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_log_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{src.id}",
+                action="draft" if body.get("publication_status") == "draft" else "publish",
+                status="pending",
+                payload_snapshot=body,
+                triggered_by=actor,
+                created_at=now,
+            ),
+            require_durable=True,
+        )
         created = await adapter.create_upstream_event(body)
+        now = datetime.now(timezone.utc).isoformat()
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_log_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{src.id}",
+                action="draft" if body.get("publication_status") == "draft" else "publish",
+                status="success",
+                external_event_id=created.get("id") if isinstance(created, dict) else None,
+                payload_snapshot=body,
+                triggered_by=actor,
+                created_at=now,
+                completed_at=now,
+            )
+        )
         return _ok_result({
             "ok": True,
             "tenant_id": tenant_cfg.id,
@@ -1245,7 +1529,44 @@ async def _handle_create_linked_event(
             "external_id": created.get("id") if isinstance(created, dict) else None,
             "event": created,
         })
+    except asyncio.CancelledError:
+        if body is not None:
+            await asyncio.shield(
+                db_manager.add_publish_log(
+                    PublishLogEntry(
+                        id=audit_log_id,
+                        tenant_id=tenant_cfg.id,
+                        event_id=audit_event_id,
+                        target_id=f"source:{src.id}",
+                        action="draft" if body.get("publication_status") == "draft" else "publish",
+                        status="failed",
+                        error_message="Publish cancelled.",
+                        payload_snapshot=body,
+                        triggered_by=actor,
+                        created_at=datetime.now(timezone.utc).isoformat(),
+                        completed_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+        raise
     except Exception as exc:
+        if body is not None:
+            now = datetime.now(timezone.utc).isoformat()
+            await db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_log_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=audit_event_id,
+                    target_id=f"source:{src.id}",
+                    action="draft" if body.get("publication_status") == "draft" else "publish",
+                    status="failed",
+                    error_message=str(exc),
+                    payload_snapshot=body,
+                    triggered_by=actor,
+                    created_at=now,
+                    completed_at=now,
+                )
+            )
         return _err_result(f"Linked Events creation failed: {exc}")
 
 
@@ -1254,6 +1575,7 @@ async def _handle_publish_event_to_targets(
     args: Dict[str, Any],
     get_events_fn: Any,
     actor: str,
+    auth_ctx: Dict[str, Any],
 ) -> Dict[str, Any]:
     event_id = str(args.get("event_id") or "").strip()
     target_ids = [str(t).strip() for t in (args.get("target_ids") or []) if str(t).strip()]
@@ -1281,7 +1603,13 @@ async def _handle_publish_event_to_targets(
             continue
         results.append(
             await _publish_event_to_target(
-                tenant_cfg, ev, target, actor, mode_override=mode_override, dry_run=dry_run
+                tenant_cfg,
+                ev,
+                target,
+                actor,
+                mode_override=mode_override,
+                dry_run=dry_run,
+                auth_ctx=auth_ctx,
             )
         )
 

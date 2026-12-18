@@ -200,9 +200,6 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
         owner_id = self.config.get("organizer_id") or self.config.get("owner_id")
         if owner_id:
             body["owner_id"] = str(owner_id)
-        email = self.credentials.get("email") or self.config.get("email")
-        if email:
-            body["email"] = str(email)
         if merged["link_url"]:
             body["links"] = [{"name": merged["title"], "url": merged["link_url"]}]
         if merged["image_url"]:
@@ -211,10 +208,14 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
         return body
 
     async def _login(self, client: httpx.AsyncClient) -> None:
-        email = str(self.credentials.get("email") or self.config.get("email") or "").strip()
+        if not self.config.get("_human_credential_bound"):
+            raise PermissionError(
+                "Menoinfo sends must be bound to the signed-in user's saved credentials."
+            )
+        email = str(self.credentials.get("email") or "").strip()
         password = str(self.credentials.get("password") or "")
         if not email or not password:
-            raise ValueError("Townbase/Menoinfo target credentials (email, password) are not configured.")
+            raise ValueError("Your Menoinfo user email and password must be saved before sending.")
 
         params = {"lang": self.lang, "country": self.country}
         headers = {"Origin": self.frontend_base, "Referer": f"{self.frontend_base}/"}
@@ -240,15 +241,22 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
 
     async def test_connection(self) -> Dict[str, Any]:
         started = time.perf_counter()
-        email = str(self.credentials.get("email") or self.config.get("email") or "").strip()
-        password = str(self.credentials.get("password") or "")
-        mock_mode = str(self.config.get("mock_mode") or "auto")
-        if mock_mode == "always" or (mock_mode == "auto" and not (email and password)):
+        if not self.config.get("_human_credential_bound"):
             return {
-                "ok": True,
-                "reachable": True,
-                "mock_mode": True,
-                "message": "Target ready in mock/dry-run mode (set email & password for live Townbase publishing).",
+                "ok": False,
+                "reachable": False,
+                "mock_mode": False,
+                "error": "Menoinfo connection tests require the signed-in user's credentials.",
+                "response_time_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            }
+        email = str(self.credentials.get("email") or "").strip()
+        password = str(self.credentials.get("password") or "")
+        if not (email and password):
+            return {
+                "ok": False,
+                "reachable": False,
+                "mock_mode": False,
+                "error": "Your Menoinfo user email and password are not saved for this target.",
                 "response_time_ms": round((time.perf_counter() - started) * 1000.0, 2),
             }
         try:
@@ -277,12 +285,18 @@ class TownbaseTargetAdapter(PublishTargetAdapter):
         existing_external_id: Optional[str],
         publish_state: PublishState,
     ) -> Dict[str, Any]:
+        if not self.config.get("_human_credential_bound"):
+            raise PermissionError(
+                "Menoinfo sends must be bound to the signed-in user's saved credentials."
+            )
         payload = self.build_payload(event, override, publish_state)
-        email = str(self.credentials.get("email") or self.config.get("email") or "").strip()
+        email = str(self.credentials.get("email") or "").strip()
         password = str(self.credentials.get("password") or "")
+        if not (email and password):
+            raise ValueError("Your Menoinfo user email and password must be saved before sending.")
         mock_mode = str(self.config.get("mock_mode") or "auto")
 
-        if mock_mode == "always" or (mock_mode == "auto" and not (email and password)):
+        if mock_mode == "always":
             ext_id = existing_external_id or f"menoinfo-mock-{int(time.time())}"
             return {
                 "external_event_id": ext_id,
@@ -355,13 +369,12 @@ class LinkedEventsTargetAdapter(PublishTargetAdapter):
     async def test_connection(self) -> Dict[str, Any]:
         started = time.perf_counter()
         api_key = str(self.credentials.get("api_key") or "").strip()
-        mock_mode = str(self.config.get("mock_mode") or "auto")
-        if mock_mode == "always" or (mock_mode == "auto" and not (self.base_url and api_key)):
+        if not self.config.get("_human_credential_bound") or not (self.base_url and api_key):
             return {
-                "ok": True,
-                "reachable": True,
-                "mock_mode": True,
-                "message": "Linked Events target ready in mock/dry-run mode.",
+                "ok": False,
+                "reachable": False,
+                "mock_mode": False,
+                "error": "Your Linked Events API key must be saved before testing.",
                 "response_time_ms": round((time.perf_counter() - started) * 1000.0, 2),
             }
         try:
@@ -391,10 +404,16 @@ class LinkedEventsTargetAdapter(PublishTargetAdapter):
         existing_external_id: Optional[str],
         publish_state: PublishState,
     ) -> Dict[str, Any]:
+        if not self.config.get("_human_credential_bound"):
+            raise PermissionError(
+                "Linked Events sends must be bound to the signed-in user's saved API key."
+            )
         payload = self.build_payload(event, override, publish_state)
         api_key = str(self.credentials.get("api_key") or "").strip()
         mock_mode = str(self.config.get("mock_mode") or "auto")
-        if mock_mode == "always" or (mock_mode == "auto" and not (self.base_url and api_key)):
+        if not (self.base_url and api_key):
+            raise ValueError("Your Linked Events API key must be saved before sending.")
+        if mock_mode == "always":
             ext_id = existing_external_id or f"le-mock-{int(time.time())}"
             return {
                 "external_event_id": ext_id,
