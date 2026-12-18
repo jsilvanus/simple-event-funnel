@@ -379,18 +379,6 @@
             <label for="tgtBaseUrlInput">Target Base URL / Endpoint</label>
             <input id="tgtBaseUrlInput" placeholder="https://hame.menoinfo.fi">
           </div>
-          <div>
-            <label for="tgtEmailInput">Target Login Email (if Townbase)</label>
-            <input id="tgtEmailInput" type="email" placeholder="viestinta@evl.fi">
-          </div>
-          <div>
-            <label for="tgtPasswordInput">Target Password (write-only)</label>
-            <input id="tgtPasswordInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
-          </div>
-          <div>
-            <label for="tgtApiKeyInput">Target API Key / Bearer Token (write-only)</label>
-            <input id="tgtApiKeyInput" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing">
-          </div>
           <div style="grid-column:1 / -1;">
             <label style="display:inline-flex;align-items:center;gap:0.4rem;margin:0;">
               <input id="tgtEnforceDraftInput" type="checkbox" style="width:auto;">
@@ -752,7 +740,7 @@
         renderTargetTabs(targets);
         renderTargetEditor(targets[0]);
         document.getElementById('publishTargetsChecks').innerHTML = targets.filter(t => t.enabled).map(t =>
-          `<label style="display:inline-flex;align-items:center;gap:0.3rem;margin:0;"><input type="checkbox" class="pub-target-check" value="${escapeHtml(t.id)}" checked style="width:auto;"> ${escapeHtml(t.name)}</label>`
+          `<label style="display:inline-flex;align-items:center;gap:0.3rem;margin:0;"><input type="checkbox" class="pub-target-check" value="${escapeHtml(t.id)}" ${usesPersonalCredentials(t) && !t.has_user_credentials ? 'disabled' : 'checked'} style="width:auto;"> ${escapeHtml(t.name)}${usesPersonalCredentials(t) && !t.has_user_credentials ? ' (save your credentials)' : ''}</label>`
         ).join('');
       }
       const canWrite = state.perms ? state.perms.has('write') : true;
@@ -807,6 +795,38 @@
       const ov = (state.currentEventDetail.overrides || {})[tgt.id] || {};
       const pane = document.getElementById('targetEditorPane');
       pane.innerHTML = `
+        ${(isMenoinfo(tgt) && state.perms && state.perms.has('write')) ? `
+          <div class="card" style="background:#fafbfc;">
+            <strong>Your Menoinfo login</strong>
+            <p class="muted" style="margin:0.35rem 0 0.75rem;">Only this user account is used to send to Menoinfo. Automated/service credentials are not accepted.</p>
+            <div class="grid-2">
+              <div>
+                <label for="menoinfoUserEmail">Menoinfo email</label>
+                <input id="menoinfoUserEmail" type="email" autocomplete="username" placeholder="Enter your Menoinfo email to set or change it">
+              </div>
+              <div>
+                <label for="menoinfoUserPassword">Menoinfo password <span class="badge ${tgt.has_user_credentials ? 'ok' : 'warn'}">${tgt.has_user_credentials ? 'Saved (hidden)' : 'Not saved'}</span></label>
+                <input id="menoinfoUserPassword" type="password" autocomplete="current-password" placeholder="${tgt.has_user_credentials ? 'Leave blank to keep saved password' : 'Enter your Menoinfo password'}">
+              </div>
+            </div>
+            <div class="actions" style="margin-top:0.6rem;">
+              <button id="saveMenoinfoCredentialsBtn" class="primary" type="button">Save My Login</button>
+              ${tgt.has_user_credentials ? '<button id="deleteMenoinfoCredentialsBtn" class="danger" type="button">Remove My Login</button>' : ''}
+            </div>
+          </div>
+        ` : ''}
+        ${(isLinkedEvents(tgt) && state.perms && state.perms.has('write')) ? `
+          <div class="card" style="background:#fafbfc;">
+            <strong>Your Linked Events API key</strong>
+            <p class="muted" style="margin:0.35rem 0 0.75rem;">Only your user-specific API key is used for your sends. Shared and automated credentials are not accepted.</p>
+            <label for="linkedEventsUserApiKey">API key <span class="badge ${tgt.has_user_credentials ? 'ok' : 'warn'}">${tgt.has_user_credentials ? 'Saved (hidden)' : 'Not saved'}</span></label>
+            <input id="linkedEventsUserApiKey" type="password" autocomplete="new-password" placeholder="${tgt.has_user_credentials ? 'Leave blank to keep saved key' : 'Enter your Linked Events API key'}">
+            <div class="actions" style="margin-top:0.6rem;">
+              <button id="saveLinkedEventsCredentialsBtn" class="primary" type="button">Save My API Key</button>
+              ${tgt.has_user_credentials ? '<button id="deleteLinkedEventsCredentialsBtn" class="danger" type="button">Remove My API Key</button>' : ''}
+            </div>
+          </div>
+        ` : ''}
         <div class="grid-2">
           <div>
             <label><input id="ovIncluded" type="checkbox" ${ov.included !== false ? 'checked' : ''} style="width:auto;"> Include event for ${escapeHtml(tgt.name)}</label>
@@ -870,6 +890,17 @@
         <pre id="payloadPreviewBox" class="json-preview hidden" style="margin-top:0.75rem;"></pre>
       `;
 
+      if (isMenoinfo(tgt) && state.perms && state.perms.has('write')) {
+        document.getElementById('saveMenoinfoCredentialsBtn').onclick = () => saveMenoinfoCredentials(tgt);
+        const removeBtn = document.getElementById('deleteMenoinfoCredentialsBtn');
+        if (removeBtn) removeBtn.onclick = () => removeMenoinfoCredentials(tgt);
+      }
+      if (isLinkedEvents(tgt) && state.perms && state.perms.has('write')) {
+        document.getElementById('saveLinkedEventsCredentialsBtn').onclick = () => saveLinkedEventsCredentials(tgt);
+        const removeBtn = document.getElementById('deleteLinkedEventsCredentialsBtn');
+        if (removeBtn) removeBtn.onclick = () => removeLinkedEventsCredentials(tgt);
+      }
+
       document.getElementById('uploadImgBtn').onclick = async () => {
         const fileInput = document.getElementById('ovImgFile');
         if (!fileInput.files || !fileInput.files[0]) return showNotice('Select an image file first.', true);
@@ -929,6 +960,86 @@
       };
     }
 
+    function isMenoinfo(target) {
+      return target && (target.target_type === 'townbase' || target.target_type === 'menoinfo');
+    }
+
+    function isLinkedEvents(target) {
+      return target && target.target_type === 'linked-events';
+    }
+
+    function usesPersonalCredentials(target) {
+      return isMenoinfo(target) || isLinkedEvents(target);
+    }
+
+    async function saveMenoinfoCredentials(target) {
+      const email = document.getElementById('menoinfoUserEmail').value.trim();
+      const password = document.getElementById('menoinfoUserPassword').value;
+      if (!target.has_user_credentials && (!email || !password)) {
+        return showNotice('Enter your Menoinfo email and password.', true);
+      }
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/menoinfo-credentials/target/${encodeURIComponent(target.id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password: password || null }),
+        });
+        document.getElementById('menoinfoUserPassword').value = '';
+        await loadContextAndEvents();
+        const refreshed = (state.context.targets || []).find(t => t.id === target.id);
+        if (refreshed) renderTargetEditor(refreshed);
+        const publishCheck = Array.from(document.querySelectorAll('.pub-target-check')).find(el => el.value === target.id);
+        if (publishCheck) {
+          publishCheck.disabled = false;
+          publishCheck.checked = true;
+        }
+        showNotice('Saved your Menoinfo login. Only your account can be used for your sends.');
+      } catch (e) { showNotice(e.message, true); }
+    }
+
+    async function removeMenoinfoCredentials(target) {
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/menoinfo-credentials/target/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
+        await loadContextAndEvents();
+        const refreshed = (state.context.targets || []).find(t => t.id === target.id);
+        if (refreshed) renderTargetEditor(refreshed);
+        showNotice('Removed your saved Menoinfo login.');
+      } catch (e) { showNotice(e.message, true); }
+    }
+
+    async function saveLinkedEventsCredentials(target) {
+      const apiKey = document.getElementById('linkedEventsUserApiKey').value;
+      if (!apiKey && !target.has_user_credentials) {
+        return showNotice('Enter your Linked Events API key.', true);
+      }
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/linked-events-credentials/target/${encodeURIComponent(target.id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_key: apiKey || null }),
+        });
+        await loadContextAndEvents();
+        const refreshed = (state.context.targets || []).find(t => t.id === target.id);
+        if (refreshed) renderTargetEditor(refreshed);
+        const publishCheck = Array.from(document.querySelectorAll('.pub-target-check')).find(el => el.value === target.id);
+        if (publishCheck) {
+          publishCheck.disabled = false;
+          publishCheck.checked = true;
+        }
+        showNotice('Saved your Linked Events API key. Only your account can be used for your sends.');
+      } catch (e) { showNotice(e.message, true); }
+    }
+
+    async function removeLinkedEventsCredentials(target) {
+      try {
+        await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/linked-events-credentials/target/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
+        await loadContextAndEvents();
+        const refreshed = (state.context.targets || []).find(t => t.id === target.id);
+        if (refreshed) renderTargetEditor(refreshed);
+        showNotice('Removed your saved Linked Events API key.');
+      } catch (e) { showNotice(e.message, true); }
+    }
+
     async function triggerPublish(modeOverride) {
       if (!state.currentEventDetail) return;
       const evId = state.currentEventDetail.event.id;
@@ -968,7 +1079,7 @@
             <div>
               <strong>${escapeHtml(tgt.name)}</strong> <span class="badge">${escapeHtml(tgt.target_type)}</span>
               ${(tgt.config && tgt.config.enforce_draft_only) ? '<span class="badge warn">Draft-only</span>' : ''}
-              <span class="badge ${tgt.has_credentials ? 'ok' : 'warn'}">${tgt.has_credentials ? 'Credentials saved (hidden)' : 'No credentials'}</span>
+              <span class="badge ${(usesPersonalCredentials(tgt) ? tgt.has_user_credentials : tgt.has_credentials) ? 'ok' : 'warn'}">${usesPersonalCredentials(tgt) ? (tgt.has_user_credentials ? 'Your credentials saved (hidden)' : 'Save your credentials in event publishing') : (tgt.has_credentials ? 'Credentials saved (hidden)' : 'No credentials')}</span>
             </div>
             <div class="actions">
               <button type="button" onclick="testTarget('${escapeHtml(tgt.id)}')">Test</button>
@@ -1026,15 +1137,9 @@
       const targetType = document.getElementById('tgtTypeInput').value;
       const defaultState = document.getElementById('tgtDefaultStateInput').value;
       const baseUrl = document.getElementById('tgtBaseUrlInput').value.trim();
-      const email = document.getElementById('tgtEmailInput').value.trim();
-      const password = document.getElementById('tgtPasswordInput').value;
-      const apiKey = document.getElementById('tgtApiKeyInput').value;
       if (!id || !name) return showNotice('Target ID and Name are required.', true);
 
       const creds = {};
-      if (email) creds.email = email;
-      if (password) creds.password = password;
-      if (apiKey) creds.api_key = apiKey;
 
       const enforceDraftOnly = document.getElementById('tgtEnforceDraftInput').checked;
       const config = targetType === 'webhook'
@@ -1055,8 +1160,6 @@
             body: JSON.stringify({ id, name, target_type: targetType, default_publish_state: defaultState, config, credentials: creds }),
           });
         }
-        document.getElementById('tgtPasswordInput').value = '';
-        document.getElementById('tgtApiKeyInput').value = '';
         await loadContextAndEvents();
         openTargetsModal();
         showNotice(`Saved target '${name}'.`);

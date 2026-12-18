@@ -30,7 +30,13 @@ SOURCE_TYPE_META = {
 }
 
 # Id given to the legacy source synthesized from the flat TenantConfig fields.
-LEGACY_SOURCE_IDS = {"katrina": "katrina", "kirkon-tapahtumat": "kt", "linked-events": "le"}
+LEGACY_SOURCE_IDS = {
+    "katrina": "katrina",
+    "kirkon-tapahtumat": "kt",
+    "linked-events": "le",
+    "menoinfo": "menoinfo",
+    "townbase": "menoinfo",
+}
 
 
 def legacy_source(tenant: TenantConfig) -> SourceConfig:

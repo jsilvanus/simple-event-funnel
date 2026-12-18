@@ -285,21 +285,34 @@ def test_menoinfo_credential_saving_masking_and_mock_write():
                     "mock_mode": "always",
                 },
             )
+            assert res.status_code == 400
+
+            res = await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "menoinfo-srk",
+                    "name": "Riihimäen seurakunta (Menoinfo)",
+                    "source_type": "menoinfo",
+                    "base_url": "https://hame.menoinfo.fi",
+                    "source_config": {
+                        "organizer_id": "6911f5e3aa1ea700070be25b",
+                        "save_as_draft": True,
+                    },
+                    "mock_mode": "always",
+                },
+            )
             assert res.status_code == 201
             cfg = res.json()["source_config"]
-            assert cfg["has_password"] is True
-            assert "super-secret-password-9999" not in cfg["password"]
-            assert cfg["password"].endswith("9999")
+            assert not cfg.get("has_password")
 
-            # Partial update omitting password preserves existing password
+            # Shared password updates are rejected.
             upd = await client.put(
                 "/api/v1/admin/tenants/menoinfo-srk",
-                json={"source_config": {"organizer_id": "6911f5e3aa1ea700070be25b", "email": "viestinta@evl.fi"}},
+                json={"source_config": {"organizer_id": "6911f5e3aa1ea700070be25b", "email": "shared@evl.fi", "password": "shared"}},
             )
-            assert upd.status_code == 200
-            assert upd.json()["source_config"]["has_password"] is True
+            assert upd.status_code == 400
             stored = await db_manager.get_tenant("menoinfo-srk")
-            assert stored.source_config["password"] == "super-secret-password-9999"
+            assert "password" not in stored.source_config
 
             # Sync and read events
             sync_res = await client.post("/api/v1/admin/tenants/menoinfo-srk/sync")
@@ -318,12 +331,7 @@ def test_menoinfo_credential_saving_masking_and_mock_write():
                     "venue_address": "Hämeenkatu 5, 11100 Riihimäki",
                 },
             )
-            assert create_ev.status_code == 201
-            created = create_ev.json()
-            assert created["ok"] is True
-            assert created["mock_mode"] is True
-            assert created["save_as_draft"] is True
-            assert created["external_id"].startswith("menoinfo-mock-")
+            assert create_ev.status_code == 403
 
             # Read-only tenant rejects POST /api/v1/events
             await client.post(
@@ -425,6 +433,7 @@ def test_menoinfo_live_http_read_and_write_mocked_transport(monkeypatch):
             "organizer_name": "Riihimäen seurakunta",
             "email": "user@evl.fi",
             "password": "pw123",
+            "_human_credential_bound": True,
         },
     )
     adapter = MenoinfoAdapter(tenant)

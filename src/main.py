@@ -1,11 +1,12 @@
 import os
 import asyncio
 import time
+import uuid
 from collections import OrderedDict
 import logging
 from pathlib import Path as FilePath
 from contextlib import asynccontextmanager
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from typing import Optional, List, Dict, Any, Tuple
 from fastapi import FastAPI, HTTPException, Query, Path, Header, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +29,7 @@ from .models import (
     KatrinaUpstreamStatus,
     CacheStatus,
     SyncResult,
+    PublishLogEntry,
     TenantConfig,
     TenantPublicInfo,
     MyTenantInfo,
@@ -66,7 +68,13 @@ from .sources import (
 from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .canva_table import build_upcoming_events_table, build_single_event_table, build_map_views_table
 from .database import db_manager
-from .auth import tenant_parish, verify_tenant_request_auth, verify_tenant_write_auth, authenticate_admin, get_admin_oidc_config
+from .auth import (
+    tenant_parish,
+    verify_tenant_request_auth,
+    authenticate_admin,
+    authenticate_parish_staff,
+    get_admin_oidc_config,
+)
 from .root_page import render_root_page
 from .discovery import discovery_client
 from .parish_api import router as parish_router
@@ -457,9 +465,14 @@ def _to_maps_admin_view(maps: MapsConfig) -> MapsAdminView:
     )
 
 
-def _sanitize_source_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _sanitize_source_config(
+    cfg: Dict[str, Any], source_type: Optional[str] = None
+) -> Dict[str, Any]:
     """Returns a copy of source_config with secret tokens/passwords masked for admin API responses."""
     out = dict(cfg or {})
+    if source_type in ("townbase", "menoinfo", "linked-events"):
+        for personal_key in ("email", "password", "api_key", "_human_credential_bound"):
+            out.pop(personal_key, None)
     for secret_key, flag_key in (("bearer_token", "has_bearer_token"), ("password", "has_password"), ("api_key", "has_api_key")):
         val = out.get(secret_key)
         if isinstance(val, str) and val:
@@ -489,7 +502,7 @@ def _to_source_admin_view(src: SourceConfig) -> SourceAdminView:
         events_endpoint=src.events_endpoint,
         groups_endpoint=src.groups_endpoint,
         mock_mode=src.mock_mode,
-        source_config=_sanitize_source_config(src.source_config),
+        source_config=_sanitize_source_config(src.source_config, src.type),
     )
 
 
@@ -502,6 +515,25 @@ def _normalize_source(src: SourceConfig) -> SourceConfig:
         parsed_unit, parsed_name = parse_katrina_base_url(base_url)
         srktunnus = srktunnus or parsed_unit
         srknimi = srknimi or parsed_name
+    source_config = dict(src.source_config or {})
+    if src.type in ("menoinfo", "townbase") and (
+        source_config.get("email") or source_config.get("password")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Menoinfo email/password cannot be stored as shared source credentials; "
+                "each human user must save their own login."
+            ),
+        )
+    if src.type == "linked-events" and source_config.get("api_key"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Linked Events API keys cannot be stored as shared source credentials; "
+                "each human user must save their own key."
+            ),
+        )
     return src.model_copy(update={
         "base_url": base_url,
         "srktunnus": srktunnus,
@@ -509,7 +541,7 @@ def _normalize_source(src: SourceConfig) -> SourceConfig:
         "paaryhma": (src.paaryhma or "").strip() or None,
         "events_endpoint": src.events_endpoint.strip().lstrip("/"),
         "groups_endpoint": src.groups_endpoint.strip().lstrip("/"),
-        "source_config": {k: v for k, v in (src.source_config or {}).items() if k not in ("has_bearer_token", "has_api_key")},
+        "source_config": {k: v for k, v in source_config.items() if k not in ("has_bearer_token", "has_api_key")},
     })
 
 
@@ -589,7 +621,7 @@ def _to_admin_view(
         id=t.id,
         name=t.name,
         source_type=t.source_type,
-        source_config=_sanitize_source_config(t.source_config),
+        source_config=_sanitize_source_config(t.source_config, t.source_type),
         maps=_to_maps_admin_view(t.maps),
         sources=source_views,
         base_url=t.base_url,
@@ -827,20 +859,150 @@ async def get_event_by_id(
 async def create_event(
     payload: EventCreateRequest,
     tenant_cfg: TenantConfig = Depends(resolve_authorized_tenant),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ):
     """Creates or publishes a new event on a write-capable tenant adapter (e.g. Menoinfo/Townbase)."""
-    adapter = get_event_adapter(tenant_cfg)
+    source = primary_source(tenant_cfg)
+    adapter = get_event_adapter(tenant_cfg, source)
     if not getattr(adapter, "supports_write", False):
         raise HTTPException(
             status_code=400,
             detail=f"Tenant '{tenant_cfg.id}' ({tenant_cfg.source_type}) does not support creating events.",
         )
+    actor: Optional[str] = None
+    audit_event_id = f"source-create-{uuid.uuid4().hex[:16]}"
+    audit_log_id = uuid.uuid4().hex[:16]
+    if source.type in ("menoinfo", "townbase"):
+        token = credentials.credentials if credentials else None
+        authorization = f"Bearer {token}" if token else None
+        auth_result = await authenticate_parish_staff(
+            tenant_cfg, authorization, required_level="write"
+        )
+        user = auth_result.get("user") or {}
+        user_id = str(user.get("sub") or "").strip()
+        if (
+            auth_result.get("auth_method") != "oidc"
+            or user.get("is_service")
+            or not user.get("is_human")
+            or not user_id
+            or not user.get("email")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Menoinfo sending requires a signed-in human Tunnus user.",
+            )
+        saved = await db_manager.get_user_credential(
+            tenant_cfg.id, user_id, "menoinfo", "source", source.id
+        )
+        if not saved or not saved.email or not saved.password:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Save your own Menoinfo login for source '{source.id}' before sending.",
+            )
+        bound_source = source.model_copy(
+            update={"source_config": {
+                **(source.source_config or {}),
+                "email": saved.email,
+                "password": saved.password,
+                "_human_credential_bound": True,
+            }}
+        )
+        adapter = create_adapter(source_view(tenant_cfg, bound_source))
+        actor = str(user.get("email") or user_id)
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_log_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{source.id}",
+                action="draft" if payload.save_as_draft else "publish",
+                status="pending",
+                payload_snapshot=payload.model_dump(mode="json"),
+                triggered_by=actor,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            ),
+            require_durable=True,
+        )
     try:
-        return await adapter.create_event(payload)
+        result = await adapter.create_event(payload)
+        if source.type in ("menoinfo", "townbase"):
+            now = datetime.now(timezone.utc).isoformat()
+            await db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_log_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=audit_event_id,
+                    target_id=f"source:{source.id}",
+                    action="draft" if result.save_as_draft else "publish",
+                    status="success",
+                    external_event_id=result.external_id,
+                    external_url=result.external_url,
+                    payload_snapshot=payload.model_dump(mode="json"),
+                    triggered_by=actor,
+                    created_at=now,
+                    completed_at=now,
+                )
+            )
+        return result
+    except asyncio.CancelledError:
+        if source.type in ("menoinfo", "townbase"):
+            now = datetime.now(timezone.utc).isoformat()
+            await asyncio.shield(
+                db_manager.add_publish_log(
+                    PublishLogEntry(
+                        id=audit_log_id,
+                        tenant_id=tenant_cfg.id,
+                        event_id=audit_event_id,
+                        target_id=f"source:{source.id}",
+                        action="publish",
+                        status="failed",
+                        error_message="Publish cancelled.",
+                        payload_snapshot=payload.model_dump(mode="json"),
+                        triggered_by=actor,
+                        created_at=now,
+                        completed_at=now,
+                    )
+                )
+            )
+        raise
     except ValueError as exc:
+        if source.type in ("menoinfo", "townbase"):
+            now = datetime.now(timezone.utc).isoformat()
+            await db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_log_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=audit_event_id,
+                    target_id=f"source:{source.id}",
+                    action="publish",
+                    status="failed",
+                    error_message=str(exc),
+                    payload_snapshot=payload.model_dump(mode="json"),
+                    triggered_by=actor,
+                    created_at=now,
+                    completed_at=now,
+                )
+            )
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         logger.error("Failed to create event for tenant=%s: %s", tenant_cfg.id, exc)
+        if source.type in ("menoinfo", "townbase"):
+            now = datetime.now(timezone.utc).isoformat()
+            await db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_log_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=audit_event_id,
+                    target_id=f"source:{source.id}",
+                    action="publish",
+                    status="failed",
+                    error_message=redact_error(str(exc)),
+                    payload_snapshot=payload.model_dump(mode="json"),
+                    triggered_by=actor,
+                    created_at=now,
+                    completed_at=now,
+                )
+            )
         raise HTTPException(status_code=502, detail=f"Upstream event creation failed: {exc}")
 
 
@@ -1026,26 +1188,62 @@ async def fetch_map_views(tenant: TenantConfig, day: Optional[str] = None) -> Di
         raise _map_http_error(exc)
 
 
-async def resolve_write_tenant(
+async def resolve_linked_events_write(
     tenant_cfg: TenantConfig = Depends(resolve_tenant),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-) -> TenantConfig:
-    """Resolves the tenant and enforces the Tunnus write permission for it."""
+) -> Dict[str, Any]:
+    """Binds Linked Events writes to a signed-in human's saved API key."""
     token = credentials.credentials if credentials else None
-    await verify_tenant_write_auth(tenant_cfg, token)
-    return tenant_cfg
-
-
-def _linked_events_adapter(tenant_cfg: TenantConfig) -> LinkedEventsAdapter:
-    # Writes go to the tenant's (first enabled) linked-events source, which need not be its primary one.
-    source = next((s for s in effective_sources(tenant_cfg) if s.type == "linked-events"), None)
-    if source is None or source.id == primary_source(tenant_cfg).id:
-        adapter = get_event_adapter(tenant_cfg)
-    else:
-        adapter = get_event_adapter(tenant_cfg, source)
+    authorization = f"Bearer {token}" if token else None
+    auth_result = await authenticate_parish_staff(
+        tenant_cfg, authorization, required_level="write"
+    )
+    user = auth_result.get("user") or {}
+    user_id = str(user.get("sub") or "").strip()
+    if (
+        auth_result.get("auth_method") != "oidc"
+        or not user.get("is_human")
+        or not user_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Linked Events sending requires a signed-in human Tunnus user.",
+        )
+    source = next(
+        (src for src in effective_sources(tenant_cfg) if src.type == "linked-events"),
+        None,
+    )
+    if source is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Tenant '{tenant_cfg.id}' is not a linked-events tenant.",
+        )
+    credential = await db_manager.get_user_credential(
+        tenant_cfg.id, user_id, "linked-events", "source", source.id
+    )
+    if not credential or not credential.password:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Save your own Linked Events API key for source '{source.id}' before sending.",
+        )
+    bound_source = source.model_copy(
+        update={
+            "source_config": {
+                **(source.source_config or {}),
+                "api_key": credential.password,
+                "_human_credential_bound": True,
+            }
+        }
+    )
+    adapter = create_adapter(source_view(tenant_cfg, bound_source))
     if not isinstance(adapter, LinkedEventsAdapter):
-        raise HTTPException(status_code=400, detail=f"Tenant '{tenant_cfg.id}' is not a linked-events tenant.")
-    return adapter
+        raise HTTPException(status_code=400, detail="Linked Events adapter is unavailable.")
+    return {
+        "tenant": tenant_cfg,
+        "source": source,
+        "adapter": adapter,
+        "actor": str(user.get("email") or user_id),
+    }
 
 
 _EVENT_ID_PATTERN = r"^[A-Za-z0-9:_.-]{1,200}$"
@@ -1054,14 +1252,84 @@ _EVENT_ID_PATTERN = r"^[A-Za-z0-9:_.-]{1,200}$"
 @app.post("/api/v1/linked-events/events", tags=["Linked Events"], status_code=201)
 async def create_linked_event(
     body: LinkedEventWrite,
-    tenant_cfg: TenantConfig = Depends(resolve_write_tenant),
+    write_ctx: Dict[str, Any] = Depends(resolve_linked_events_write),
 ):
     """Creates an event on the tenant's Linked Events instance, under the tenant's publisher."""
-    adapter = _linked_events_adapter(tenant_cfg)
+    tenant_cfg: TenantConfig = write_ctx["tenant"]
+    source: SourceConfig = write_ctx["source"]
+    adapter: LinkedEventsAdapter = write_ctx["adapter"]
+    audit_id = uuid.uuid4().hex[:16]
+    audit_event_id = f"linked-source-{uuid.uuid4().hex[:16]}"
+    now = datetime.now(timezone.utc).isoformat()
+    payload = adapter.prepare_body(body)
+    await db_manager.add_publish_log(
+        PublishLogEntry(
+            id=audit_id,
+            tenant_id=tenant_cfg.id,
+            event_id=audit_event_id,
+            target_id=f"source:{source.id}",
+            action="publish",
+            status="pending",
+            payload_snapshot=payload,
+            triggered_by=write_ctx["actor"],
+            created_at=now,
+        ),
+        require_durable=True,
+    )
     try:
-        created = await adapter.create_upstream_event(adapter.prepare_body(body))
-    except LinkedEventsError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        created = await adapter.create_upstream_event(payload)
+        completed = datetime.now(timezone.utc).isoformat()
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{source.id}",
+                action="publish",
+                status="success",
+                external_event_id=created.get("id"),
+                payload_snapshot=payload,
+                triggered_by=write_ctx["actor"],
+                created_at=now,
+                completed_at=completed,
+            )
+        )
+    except asyncio.CancelledError:
+        await asyncio.shield(
+            db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=audit_event_id,
+                    target_id=f"source:{source.id}",
+                    action="publish",
+                    status="failed",
+                    error_message="Publish cancelled.",
+                    payload_snapshot=payload,
+                    triggered_by=write_ctx["actor"],
+                    created_at=now,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                )
+            )
+        )
+        raise
+    except Exception as exc:
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_id,
+                tenant_id=tenant_cfg.id,
+                event_id=audit_event_id,
+                target_id=f"source:{source.id}",
+                action="publish",
+                status="failed",
+                error_message=str(exc),
+                payload_snapshot=payload,
+                triggered_by=write_ctx["actor"],
+                created_at=now,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+        )
+        raise HTTPException(status_code=502, detail=f"Linked Events create failed: {exc}")
     return {"id": created.get("id")}
 
 
@@ -1069,14 +1337,82 @@ async def create_linked_event(
 async def update_linked_event(
     body: LinkedEventWrite,
     event_id: str = Path(..., pattern=_EVENT_ID_PATTERN),
-    tenant_cfg: TenantConfig = Depends(resolve_write_tenant),
+    write_ctx: Dict[str, Any] = Depends(resolve_linked_events_write),
 ):
     """Replaces an event on the tenant's Linked Events instance. event_id is the upstream id."""
-    adapter = _linked_events_adapter(tenant_cfg)
+    tenant_cfg: TenantConfig = write_ctx["tenant"]
+    source: SourceConfig = write_ctx["source"]
+    adapter: LinkedEventsAdapter = write_ctx["adapter"]
+    audit_id = uuid.uuid4().hex[:16]
+    now = datetime.now(timezone.utc).isoformat()
+    payload = adapter.prepare_body(body)
+    await db_manager.add_publish_log(
+        PublishLogEntry(
+            id=audit_id,
+            tenant_id=tenant_cfg.id,
+            event_id=event_id,
+            target_id=f"source:{source.id}",
+            action="update",
+            status="pending",
+            payload_snapshot=payload,
+            triggered_by=write_ctx["actor"],
+            created_at=now,
+        ),
+        require_durable=True,
+    )
     try:
-        updated = await adapter.update_upstream_event(event_id, adapter.prepare_body(body))
-    except LinkedEventsError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        updated = await adapter.update_upstream_event(event_id, payload)
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_id,
+                tenant_id=tenant_cfg.id,
+                event_id=event_id,
+                target_id=f"source:{source.id}",
+                action="update",
+                status="success",
+                external_event_id=updated.get("id", event_id),
+                payload_snapshot=payload,
+                triggered_by=write_ctx["actor"],
+                created_at=now,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+        )
+    except asyncio.CancelledError:
+        await asyncio.shield(
+            db_manager.add_publish_log(
+                PublishLogEntry(
+                    id=audit_id,
+                    tenant_id=tenant_cfg.id,
+                    event_id=event_id,
+                    target_id=f"source:{source.id}",
+                    action="update",
+                    status="failed",
+                    error_message="Publish cancelled.",
+                    payload_snapshot=payload,
+                    triggered_by=write_ctx["actor"],
+                    created_at=now,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                )
+            )
+        )
+        raise
+    except Exception as exc:
+        await db_manager.add_publish_log(
+            PublishLogEntry(
+                id=audit_id,
+                tenant_id=tenant_cfg.id,
+                event_id=event_id,
+                target_id=f"source:{source.id}",
+                action="update",
+                status="failed",
+                error_message=str(exc),
+                payload_snapshot=payload,
+                triggered_by=write_ctx["actor"],
+                created_at=now,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+        )
+        raise HTTPException(status_code=502, detail=f"Linked Events update failed: {exc}")
     return {"id": updated.get("id", event_id)}
 
 
@@ -1354,12 +1690,31 @@ async def admin_create_tenant(payload: TenantCreateRequest):
         parsed_unit, parsed_name = parse_katrina_base_url(payload.base_url)
         srktunnus = srktunnus or parsed_unit
         srknimi = srknimi or parsed_name
+    source_config = dict(payload.source_config or {})
+    if payload.source_type in ("menoinfo", "townbase") and (
+        source_config.get("email") or source_config.get("password")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Menoinfo email/password cannot be stored as shared tenant credentials; "
+                "each human user must save their own login."
+            ),
+        )
+    if payload.source_type == "linked-events" and source_config.get("api_key"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Linked Events API keys cannot be stored as shared tenant credentials; "
+                "each human user must save their own key."
+            ),
+        )
 
     tenant = TenantConfig(
         id=payload.id,
         name=payload.name.strip(),
         source_type=payload.source_type,
-        source_config=payload.source_config,
+        source_config=source_config,
         maps=payload.maps or MapsConfig(),
         sources=_prepare_sources(payload.sources, []),
         base_url=payload.base_url.strip().rstrip("/"),
@@ -1418,6 +1773,28 @@ async def admin_update_tenant(tenant_id: str, payload: TenantUpdateRequest):
             old_val = existing_cfg.get(secret_key)
             if (not new_val or (isinstance(new_val, str) and new_val == mask_token(str(old_val or "")))) and old_val:
                 merged_cfg[secret_key] = old_val
+        resulting_type = payload.source_type or existing.source_type
+        if resulting_type in ("menoinfo", "townbase"):
+            if merged_cfg.get("email") or merged_cfg.get("password"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Menoinfo email/password cannot be stored as shared tenant credentials; "
+                        "each human user must save their own login."
+                    ),
+                )
+            merged_cfg.pop("email", None)
+            merged_cfg.pop("password", None)
+        elif resulting_type == "linked-events":
+            if merged_cfg.get("api_key"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Linked Events API keys cannot be stored as shared tenant credentials; "
+                        "each human user must save their own key."
+                    ),
+                )
+            merged_cfg.pop("api_key", None)
         updates["source_config"] = merged_cfg
     if payload.sources is not None:
         updates["sources"] = _prepare_sources(payload.sources, configured_sources(existing))

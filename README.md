@@ -45,6 +45,8 @@ Palvelu tarjoaa:
 
 **Tunnus-käyttäjätokenit:** `auth_mode: tunnus` hyväksyy edelleen palvelutokenit (`events:read` -scope, kaikki vuokralaiset). Käyttäjätokenilla, jossa on `groups`-claim, pääsy vaatii ryhmän `parish/<seurakunta>` tai `parish/<seurakunta>/...`; seurakunta on `source_config.parish` (oletus vuokralaisen id). Ei sopivaa ryhmää: 404; ei ryhmiä eikä palvelu-scopea: 401.
 
+**Julkaisupalvelujen tunnukset:** Menoinfo/Townbase ja Linked Events käyttävät aina kirjautuneen Tunnus-käyttäjän omia, käyttäjä- ja kohdekohtaisesti tallennettuja tunnuksia. Jaettuja tenant- tai target-tunnuksia ei hyväksytä, eikä palvelutokeni voi lähettää näihin palveluihin. PostgreSQL-käytössä henkilökohtaisten salasanojen ja API-avainten salaus edellyttää ympäristömuuttujaa `PUBLISHING_CREDENTIALS_KEY` (aiemmin `MENOINFO_CREDENTIALS_KEY`; vähintään 32 tavun satunnainen, sovelluksen ulkopuolella hallittu salaisuus). Muuttujan on oltava sama kaikilla instansseilla. Tuotantolähetys estyy, ellei auditointirivi voida tallentaa PostgreSQL:ään ennen ulkoista pyyntöä.
+
 ---
 
 **Tapahtumakokoelmat (lähteet):** Seurakunta (vuokralainen) voi saada tapahtumia useasta lähteestä: Katrinasta ja/tai Kirkon tapahtumista. Jokainen lähde on oma kokoelmansa. Kokoelmia ei yhdistetä, ja tapahtumien tunnukset ovat lähteen omia tunnuksia.

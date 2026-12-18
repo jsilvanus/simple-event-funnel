@@ -11,7 +11,12 @@ from httpx import AsyncClient, ASGITransport
 from src.main import app
 from src.database import db_manager
 from src import auth as auth_module
-from src.models import PublishTargetConfig, SourceConfig, TenantConfig
+from src.models import (
+    PublishTargetConfig,
+    SourceConfig,
+    TenantConfig,
+    UserServiceCredential,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +42,7 @@ def reset_state(monkeypatch):
 
 
 def _make_tokens(monkeypatch) -> Dict[str, str]:
+    monkeypatch.setenv("ADMIN_OIDC_CLIENT_ID", "sieve-mcp-client")
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
     public_jwk["kid"] = "mcp-write-kid-1"
@@ -51,6 +57,7 @@ def _make_tokens(monkeypatch) -> Dict[str, str]:
         payload = {
             "iss": "https://tunnus.example.fi",
             "exp": now + timedelta(minutes=15),
+            "azp": "sieve-mcp-client",
             **claims,
         }
         return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": "mcp-write-kid-1"})
@@ -130,6 +137,16 @@ def test_mcp_rbac_read_vs_write_vs_anonymous_and_service_tokens(monkeypatch):
                 default_publish_state="draft",
                 config={"base_url": "https://hame.menoinfo.fi", "enforce_draft_only": True, "mock_mode": "always"},
                 credentials={"email": "bot@example.fi", "password": "super-secret-password"},
+            )
+        )
+        await db_manager.upsert_user_credential(
+            UserServiceCredential(
+                tenant_id="riihimaki",
+                user_id="writer-1",
+                resource_type="target",
+                resource_id="menoinfo-hame",
+                email="writer@menoinfo.fi",
+                password="writer-secret",
             )
         )
 
@@ -235,7 +252,7 @@ def test_mcp_rbac_read_vs_write_vs_anonymous_and_service_tokens(monkeypatch):
             assert created_data["enforce_draft_only"] is True
             assert created_data["mock_mode"] is True
 
-            # 7. Service token with events:write can also write
+            # 7. A service token cannot publish to Menoinfo, even with events:write.
             svc_created = await _mcp_call(
                 client,
                 "/riihimaki/mcp",
@@ -243,7 +260,8 @@ def test_mcp_rbac_read_vs_write_vs_anonymous_and_service_tokens(monkeypatch):
                 {"title": "Service Event", "start_time": "2026-12-21T18:00:00+02:00"},
                 token=tokens["service_write"],
             )
-            assert svc_created["isError"] is False
+            assert svc_created["isError"] is True
+            assert "signed-in human" in svc_created["content"][0]["text"]
 
     asyncio.run(_run())
 
@@ -335,7 +353,7 @@ def test_mcp_list_all_sources_linked_events_and_publish_to_targets(monkeypatch):
             # Pick an event from katrina to publish to both targets
             kat_event_id = next(i["id"] for i in all_payload["items"] if i["source"] == "katrina")
 
-            # 2. publish_event_to_targets publishes to menoinfo + linked and writes publish logs
+            # 2. A service token cannot publish to either personal service.
             pub_res = await _mcp_call(
                 client,
                 "/multi-parish/mcp",
@@ -346,10 +364,13 @@ def test_mcp_list_all_sources_linked_events_and_publish_to_targets(monkeypatch):
             assert pub_res["isError"] is False
             pub_data = json.loads(pub_res["content"][0]["text"])
             assert len(pub_data["results"]) == 2
-            assert all(r["ok"] is True for r in pub_data["results"])
+            assert next(r for r in pub_data["results"] if r["target_id"] == "linked")["ok"] is False
+            assert "signed-in human" in next(
+                r for r in pub_data["results"] if r["target_id"] == "linked"
+            )["error"]
             menoinfo_res = next(r for r in pub_data["results"] if r["target_id"] == "menoinfo")
-            assert menoinfo_res["publish_state"] == "draft"
-            assert menoinfo_res["enforce_draft_only"] is True
+            assert menoinfo_res["ok"] is False
+            assert "signed-in human" in menoinfo_res["error"]
 
             # 3. list_publish_logs returns the logged entries
             logs_res = await _mcp_call(
@@ -361,7 +382,7 @@ def test_mcp_list_all_sources_linked_events_and_publish_to_targets(monkeypatch):
             )
             assert logs_res["isError"] is False
             logs_data = json.loads(logs_res["content"][0]["text"])
-            assert len(logs_data["logs"]) == 2
+            assert len(logs_data["logs"]) == 0
 
             # 4. create_linked_event against target
             le_target_res = await _mcp_call(
@@ -376,10 +397,8 @@ def test_mcp_list_all_sources_linked_events_and_publish_to_targets(monkeypatch):
                 },
                 token=tokens["service_write"],
             )
-            assert le_target_res["isError"] is False
-            le_target_data = json.loads(le_target_res["content"][0]["text"])
-            assert le_target_data["mode"] == "target"
-            assert le_target_data["target_id"] == "linked"
+            assert le_target_res["isError"] is True
+            assert "signed-in human" in le_target_res["content"][0]["text"]
 
             # 5. create_linked_event against source='le'
             le_src_res = await _mcp_call(
@@ -393,9 +412,7 @@ def test_mcp_list_all_sources_linked_events_and_publish_to_targets(monkeypatch):
                 },
                 token=tokens["service_write"],
             )
-            assert le_src_res["isError"] is False
-            le_src_data = json.loads(le_src_res["content"][0]["text"])
-            assert le_src_data["mode"] == "source"
-            assert le_src_data["external_id"] == "sieve:created-99"
+            assert le_src_res["isError"] is True
+            assert "signed-in human" in le_src_res["content"][0]["text"]
 
     asyncio.run(_run())
