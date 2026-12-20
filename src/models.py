@@ -687,3 +687,39 @@ class PublishLogEntry(BaseModel):
     triggered_by: Optional[str] = None
     created_at: str
     completed_at: Optional[str] = None
+
+
+# --- Sieve-native events (events created inside Sieve, collection type 'sieve') ---
+
+class NativeEventRecord(BaseModel):
+    """One Sieve-native event as stored. `data` holds the validated fields (see native_events.py)."""
+    tenant_id: str = Field(description="Storage key of the collection ('<tenant>' or '<tenant>/<source>')")
+    event_id: str = Field(description="'sieve-<uuid4 hex>'")
+    data: Dict[str, Any]
+    created_by: Optional[str] = None
+    created_at: str
+    updated_at: str
+    deleted: bool = False
+
+
+class NativeEventCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=300)
+    start_time: str = Field(..., description="ISO 8601. Without an offset it is read as Helsinki time.")
+    end_time: Optional[str] = Field(None, description="ISO 8601, not before start_time")
+    description: Optional[str] = Field(None, max_length=5000, description="Plain text")
+    venue: Optional[str] = Field(None, max_length=200)
+    venue_address: Optional[str] = Field(None, max_length=300)
+    category: Optional[str] = Field(None, max_length=100)
+    url: Optional[str] = Field(None, max_length=2000, description="http(s) link")
+
+
+class NativeEventPatchRequest(BaseModel):
+    """Partial update: omitted fields keep their stored value. Send null to clear an optional field."""
+    title: Optional[str] = Field(None, min_length=1, max_length=300)
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    description: Optional[str] = Field(None, max_length=5000)
+    venue: Optional[str] = Field(None, max_length=200)
+    venue_address: Optional[str] = Field(None, max_length=300)
+    category: Optional[str] = Field(None, max_length=100)
+    url: Optional[str] = Field(None, max_length=2000)

@@ -38,6 +38,9 @@ Palvelu tarjoaa:
 | `GET` | `/api/v1/canva/table/maps` | Canva DataTable karttanäkymistä ja SVG-osoitteista |
 | `POST` | `/api/v1/linked-events/events?tenant=<id>` | Luo tapahtuma tenantin Linked Events -instanssiin (vaatii Tunnus-kirjoitusoikeuden: `events:write` tai `parish/<seurakunta>/sieve-write`) |
 | `PUT` | `/api/v1/linked-events/events/{id}?tenant=<id>` | Päivittää tapahtuman Linked Events -instanssissa (sama kirjoitusoikeus) |
+| `POST` | `/api/v1/parish/{tenant}/events?source=<id>` | Luo tapahtuma Sieveen (`sieve`-tyyppinen kokoelma, tunnus `sieve-<uuid>`; vaatii `parish/<seurakunta>/sieve-write`) |
+| `PUT` | `/api/v1/parish/{tenant}/events/{id}?source=<id>` | Muokkaa Sieveen luotua tapahtumaa (osittainen päivitys) |
+| `DELETE` | `/api/v1/parish/{tenant}/events/{id}?source=<id>` | Poistaa Sieveen luodun tapahtuman (pehmeä poisto) |
 | `GET` | `/.well-known/tunnus-discovery`| Tunnus Service Discovery -rekisteröintimanifesti |
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja Katrina-yhteyden terveystarkistus |
 
@@ -56,6 +59,7 @@ Palvelu tarjoaa:
 - Katrina ilman web-moduulia (paikkamerkki) ei ole live.
 - `POST /api/v1/sync` synkronoi jokaisen kokoelman erikseen. Yhden lähteen virhe ei estä muita, ja vastauksen `sources`-listassa on kunkin oma tulos.
 - Seurakunnan julkaisu-API ja -käyttöliittymä (`/api/v1/parish/{tenant}/...`, `/parish/{tenant}`) näyttävät kerralla yhden kokoelman: `?source=<id>` valitsee sen, ilman parametria käytetään oletuskokoelmaa. Kokoelmia ei yhdistetä, joten sama tapahtuma-id eri lähteissä ei häviä, ja ylikirjoitukset, julkaisutilat ja lokit ovat kokoelmakohtaisia (oletuskokoelman avaimet ovat ennallaan, muiden muotoa `<lähde>|<id>`). Käyttöliittymässä kokoelmien välilehdet näkyvät vain, kun vuokralaisella on useampi käytössä oleva lähde.
+- **Sieve-omat tapahtumat** (`type: sieve`, nimi "Sieve (own events)"): seurakunta voi luoda tapahtumia suoraan Sieveen, eikä vain julkaista Katrinasta tai Kirkon tapahtumista. Lisää vuokralaiselle `sources`-listaan käytössä oleva lähde `type: sieve`. Tapahtumat tallennetaan tauluun `sieve_native_events` (pehmeä poisto), ja kokoelma on erillinen muista. Kirjoitukset tehdään samoilla REST-reiteillä kuin yllä (`POST`/`PUT`/`DELETE`) ja MCP-työkaluilla `create_sieve_event`, `update_sieve_event` ja `delete_sieve_event`, joilla on samat kirjoitusoikeudet kuin muilla kirjoitustyökaluilla. Katrina- ja Kirkon tapahtumat -kokoelmiin ei voi kirjoittaa (400). Parish-käyttöliittymässä "New event" -painike näkyy vain, kun aktiivinen kokoelma on Sieve-tyyppinen. Ajat ilman aikavyöhykettä tulkitaan Helsingin ajaksi, ja kenttien pituusrajat ovat samat REST- ja MCP-rajapinnassa. Katso `docs/event-linker-api-contract.yaml`.
 - Admin-UI:n "Event sources" -osiossa lähteitä lisätään ja poistetaan. Salaisuudet näytetään maskattuina, ja tyhjä salaisuuskenttä päivityksessä säilyttää saman id:n tallennetun arvon.
 
 ## 🛠️ Paikallinen kehitys ja testaus

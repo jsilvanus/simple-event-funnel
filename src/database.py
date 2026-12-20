@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from cryptography.fernet import Fernet, InvalidToken
 
 from .models import (
+    NativeEventRecord,
     MapsConfig,
     SourceConfig,
     EventDetail,
@@ -102,6 +103,8 @@ class DatabaseManager:
         self._memory_overrides: Dict[str, Dict[Tuple[str, str], EventTargetOverride]] = {}
         self._memory_publish_logs: Dict[str, List[PublishLogEntry]] = {}
         self._memory_media: Dict[str, MediaAsset] = {}
+        # collection key -> event id -> Sieve-native event record
+        self._memory_native: Dict[str, Dict[str, NativeEventRecord]] = {}
         self.allow_ephemeral_publish_audit: bool = False
         self._memory_user_credentials: Dict[
             Tuple[str, str, str, str, str], UserServiceCredential
@@ -317,6 +320,17 @@ class DatabaseManager:
             PRIMARY KEY (tenant_id, user_id, service, resource_type, resource_id),
             CHECK (service IN ('menoinfo', 'linked-events')),
             CHECK (resource_type IN ('target', 'source'))
+        );
+
+        CREATE TABLE IF NOT EXISTS sieve_native_events (
+            tenant_id VARCHAR(160) NOT NULL,
+            event_id TEXT NOT NULL,
+            data JSONB NOT NULL DEFAULT '{}',
+            created_by TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            deleted BOOLEAN NOT NULL DEFAULT FALSE,
+            PRIMARY KEY (tenant_id, event_id)
         );
         """
         migration_query = """
@@ -1563,6 +1577,113 @@ class DatabaseManager:
             except Exception as exc:
                 self.last_error = str(exc)
         return asset
+
+    # --- Sieve-native events (sieve_native_events); keys are collection storage keys ---
+
+    async def upsert_native_event(self, record: NativeEventRecord) -> NativeEventRecord:
+        self._memory_native.setdefault(record.tenant_id, {})[record.event_id] = record.model_copy(deep=True)
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO sieve_native_events (tenant_id, event_id, data, created_by, created_at, updated_at, deleted)
+                        VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)
+                        ON CONFLICT (tenant_id, event_id) DO UPDATE SET
+                            data = EXCLUDED.data,
+                            updated_at = EXCLUDED.updated_at,
+                            deleted = EXCLUDED.deleted;
+                        """,
+                        record.tenant_id,
+                        record.event_id,
+                        json.dumps(record.data),
+                        record.created_by,
+                        datetime.fromisoformat(record.created_at),
+                        datetime.fromisoformat(record.updated_at),
+                        record.deleted,
+                    )
+            except Exception as exc:
+                self.last_error = str(exc)
+                raise
+        return record
+
+    async def get_native_event(self, tenant_id: str, event_id: str) -> Optional[NativeEventRecord]:
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        "SELECT * FROM sieve_native_events WHERE tenant_id = $1 AND event_id = $2;",
+                        tenant_id,
+                        event_id,
+                    )
+                return self._row_to_native(row) if row else None
+            except Exception as exc:
+                self.last_error = str(exc)
+                raise
+        rec = self._memory_native.get(tenant_id, {}).get(event_id)
+        return rec.model_copy(deep=True) if rec else None
+
+    async def list_native_events(self, tenant_id: str) -> List[NativeEventRecord]:
+        """Live (not deleted) native events of one collection."""
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        "SELECT * FROM sieve_native_events WHERE tenant_id = $1 AND deleted = FALSE;",
+                        tenant_id,
+                    )
+                return [self._row_to_native(r) for r in rows]
+            except Exception as exc:
+                self.last_error = str(exc)
+                raise
+        return [
+            rec.model_copy(deep=True)
+            for rec in self._memory_native.get(tenant_id, {}).values()
+            if not rec.deleted
+        ]
+
+    async def soft_delete_native_event(self, tenant_id: str, event_id: str) -> bool:
+        rec = self._memory_native.get(tenant_id, {}).get(event_id)
+        if rec is not None:
+            rec.deleted = True
+            rec.updated_at = datetime.now(timezone.utc).isoformat()
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    result = await conn.execute(
+                        "UPDATE sieve_native_events SET deleted = TRUE, updated_at = NOW() WHERE tenant_id = $1 AND event_id = $2;",
+                        tenant_id,
+                        event_id,
+                    )
+                return result.endswith(" 1")
+            except Exception as exc:
+                self.last_error = str(exc)
+                raise
+        return rec is not None
+
+    async def clear_events(self, tenant_id: str) -> None:
+        """Drops the cached events of one collection, so the next read rebuilds them from the source."""
+        self._memory_fallback.pop(tenant_id, None)
+        if self.is_connected and self.pool:
+            try:
+                async with self.pool.acquire() as conn:
+                    await conn.execute("DELETE FROM katrina_events_cache WHERE tenant_id = $1;", tenant_id)
+            except Exception as exc:
+                self.last_error = str(exc)
+                raise
+
+    @staticmethod
+    def _row_to_native(row: Any) -> NativeEventRecord:
+        data = json.loads(row["data"]) if isinstance(row["data"], str) else (row["data"] or {})
+        return NativeEventRecord(
+            tenant_id=row["tenant_id"],
+            event_id=row["event_id"],
+            data=data,
+            created_by=row["created_by"],
+            created_at=row["created_at"].isoformat(),
+            updated_at=row["updated_at"].isoformat(),
+            deleted=bool(row["deleted"]),
+        )
 
     async def get_media_asset(self, asset_id: str) -> Optional[MediaAsset]:
         if asset_id in self._memory_media:

@@ -155,6 +155,119 @@ paths:
         '502':
           $ref: '#/components/responses/KatrinaGatewayError'
 
+  /api/v1/parish/{tenant_id}/events:
+    post:
+      tags:
+        - Parish publishing
+      summary: Luo uusi tapahtuma Sieveen (Sieve-omat tapahtumat -kokoelma)
+      description: |
+        Luo tapahtuman seurakunnan omaan `sieve`-tyyppiseen kokoelmaan. Tapahtuman tunnus on `sieve-<uuid>`.
+        Ajat ilman aikavyöhykettä tulkitaan Helsingin ajaksi. Katrina- ja Kirkon tapahtumat -kokoelmiin
+        kirjoittaminen on kielletty (400). Vaatii kirjoitusoikeuden (`parish/<seurakunta>/sieve-write`).
+      operationId: parishCreateNativeEvent
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativeEventCreate'
+      responses:
+        '201':
+          description: Luotu tapahtuma (`event` sisältää EventDetail-kentät ja `source`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeEventResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '422':
+          description: Puuttuva tai liian pitkä kenttä
+
+  /api/v1/parish/{tenant_id}/events/{event_id}:
+    put:
+      tags:
+        - Parish publishing
+      summary: Muokkaa Sieveen luotua tapahtumaa (osittainen päivitys)
+      description: |
+        Vain `sieve`-kokoelman tapahtumat. Puuttuvat kentät säilyvät; `null` tyhjentää valinnaisen kentän.
+        Virheellinen tila (esim. päättyy ennen alkua) hylätään eikä mitään tallenneta.
+      operationId: parishUpdateNativeEvent
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "sieve-3f2a9c"
+        - $ref: '#/components/parameters/SourceQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativeEventPatch'
+      responses:
+        '200':
+          description: Päivitetty tapahtuma
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeEventResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    delete:
+      tags:
+        - Parish publishing
+      summary: Poista Sieveen luotu tapahtuma (pehmeä poisto)
+      description: Tapahtuma poistuu kokoelmasta. Julkaisuhistoria säilyy.
+      operationId: parishDeleteNativeEvent
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Poistettu
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  event_id:
+                    type: string
+                  source:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
   /api/v1/sources:
     get:
       tags:
@@ -605,6 +718,86 @@ components:
             message: "Katrina ERP -rajapintaan ei saatu yhteyttä. Palautetaan edellinen välimuistitilanne."
 
   schemas:
+    NativeEventCreate:
+      type: object
+      required:
+        - title
+        - start_time
+      properties:
+        title:
+          type: string
+          maxLength: 300
+        start_time:
+          type: string
+          description: ISO 8601. Ilman aikavyöhykettä Helsingin aika.
+          example: "2026-12-24T16:00"
+        end_time:
+          type: string
+          nullable: true
+          description: ISO 8601, ei ennen start_time-arvoa
+        description:
+          type: string
+          maxLength: 5000
+          description: Pelkkä teksti
+        venue:
+          type: string
+          maxLength: 200
+        venue_address:
+          type: string
+          maxLength: 300
+        category:
+          type: string
+          maxLength: 100
+          description: Oletus "Yleinen"
+        url:
+          type: string
+          maxLength: 2000
+          description: Alkaa http:// tai https://
+    NativeEventPatch:
+      type: object
+      description: Kaikki kentät valinnaisia. Puuttuva kenttä säilyy, null tyhjentää.
+      properties:
+        title:
+          type: string
+          maxLength: 300
+          nullable: true
+        start_time:
+          type: string
+          nullable: true
+        end_time:
+          type: string
+          nullable: true
+        description:
+          type: string
+          maxLength: 5000
+          nullable: true
+        venue:
+          type: string
+          maxLength: 200
+          nullable: true
+        venue_address:
+          type: string
+          maxLength: 300
+          nullable: true
+        category:
+          type: string
+          maxLength: 100
+          nullable: true
+        url:
+          type: string
+          maxLength: 2000
+          nullable: true
+    NativeEventResponse:
+      type: object
+      required:
+        - event
+        - source
+      properties:
+        event:
+          type: object
+          description: EventDetail-kentät ja `source` (kokoelman id)
+        source:
+          type: string
     PaginatedEventList:
       type: object
       required:

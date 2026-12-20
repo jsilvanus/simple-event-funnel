@@ -26,6 +26,14 @@ from .adapters import create_adapter
 from .linked_events import LinkedEventWrite
 from .maps import MapsClient, MapsNotSupported, MapUpstreamError
 from .database import db_manager
+from .native_events import (
+    NativeEventError,
+    create_native_event,
+    delete_native_event,
+    record_to_detail,
+    require_sieve_collection,
+    update_native_event,
+)
 from .models import (
     EventCreateRequest,
     EventDetail,
@@ -178,7 +186,9 @@ async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
 MAP_TOOL_NAMES = ("list_map_views", "get_map_svg")
 PUBLIC_READ_TOOL_NAMES = ("list_events", "get_event", "list_categories", "list_venues", *MAP_TOOL_NAMES)
 STAFF_READ_TOOL_NAMES = ("list_publish_targets", "list_publish_logs")
-WRITE_TOOL_NAMES = ("create_menoinfo_event", "create_linked_event", "publish_event_to_targets")
+SIEVE_WRITE_TOOL_NAMES = ("create_sieve_event", "update_sieve_event", "delete_sieve_event")
+WRITE_TOOL_NAMES = ("create_menoinfo_event", "create_linked_event", "publish_event_to_targets", *SIEVE_WRITE_TOOL_NAMES)
+NATIVE_FIELD_KEYS = ("title", "start_time", "end_time", "description", "venue", "venue_address", "category", "url")
 
 
 # Collection selector shared by the event tools (same name as the ?source= query parameter).
@@ -369,6 +379,63 @@ def _write_tools() -> List[Dict[str, Any]]:
                 "additionalProperties": False,
             },
             "annotations": {"readOnlyHint": False, "openWorldHint": True},
+        },
+        {
+            "name": "create_sieve_event",
+            "description": "Create an event inside Sieve itself (a 'sieve' own-events collection, not a publish target). Times without an offset are Helsinki time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Event title"},
+                    "start_time": {"type": "string", "description": "ISO 8601 start datetime"},
+                    "end_time": {"type": "string", "description": "ISO 8601 end datetime, not before start_time"},
+                    "description": {"type": "string", "description": "Plain-text description"},
+                    "venue": {"type": "string", "description": "Venue name"},
+                    "venue_address": {"type": "string", "description": "Venue street address"},
+                    "category": {"type": "string", "description": "Category (default 'Yleinen')"},
+                    "url": {"type": "string", "description": "Event link (http or https)"},
+                    **SOURCE_PROP,
+                },
+                "required": ["title", "start_time"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "openWorldHint": False},
+        },
+        {
+            "name": "update_sieve_event",
+            "description": "Edit a Sieve-native event. Omitted fields are kept; null clears an optional field.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "string", "description": "Sieve-native event ID ('sieve-...')"},
+                    "title": {"type": ["string", "null"]},
+                    "start_time": {"type": ["string", "null"]},
+                    "end_time": {"type": ["string", "null"]},
+                    "description": {"type": ["string", "null"]},
+                    "venue": {"type": ["string", "null"]},
+                    "venue_address": {"type": ["string", "null"]},
+                    "category": {"type": ["string", "null"]},
+                    "url": {"type": ["string", "null"]},
+                    **SOURCE_PROP,
+                },
+                "required": ["event_id"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "openWorldHint": False},
+        },
+        {
+            "name": "delete_sieve_event",
+            "description": "Delete a Sieve-native event (soft delete; the event leaves the collection).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "string", "description": "Sieve-native event ID ('sieve-...')"},
+                    **SOURCE_PROP,
+                },
+                "required": ["event_id"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "openWorldHint": False},
         },
     ]
 
@@ -982,6 +1049,9 @@ async def _execute_tool(
             ],
         })
 
+    if name in SIEVE_WRITE_TOOL_NAMES:
+        return await _handle_sieve_write(name, tenant_cfg, args, _actor_from_auth(auth_ctx))
+
     if name == "create_menoinfo_event":
         return await _handle_create_menoinfo_event(
             tenant_cfg, args, _actor_from_auth(auth_ctx), auth_ctx
@@ -1237,6 +1307,29 @@ async def _publish_event_to_target(
             "action": action,
             "error": str(exc),
         }
+
+
+async def _handle_sieve_write(name: str, tenant_cfg: TenantConfig, args: Dict[str, Any], actor: str) -> Dict[str, Any]:
+    """create/update/delete of Sieve-native events: the same shared helpers as the parish REST routes."""
+    src, err = _source_arg(tenant_cfg, args)
+    if err is not None:
+        return err
+    key = storage_key(tenant_cfg, src)
+    event_id = str(args.get("event_id") or "")
+    fields = {k: v for k, v in args.items() if k in NATIVE_FIELD_KEYS}
+    try:
+        require_sieve_collection(src.type)
+        if name == "create_sieve_event":
+            record = await create_native_event(key, fields, actor)
+        elif name == "update_sieve_event":
+            record = await update_native_event(key, event_id, fields, actor)
+        else:
+            await delete_native_event(key, event_id)
+            return _ok_result({"deleted": True, "event_id": event_id, "source": src.id})
+    except NativeEventError as exc:
+        return _err_result(exc.detail)
+    detail = record_to_detail(record, tenant_cfg.name)
+    return _ok_result({"event": {**detail.model_dump(), "source": src.id}, "source": src.id})
 
 
 async def _handle_create_menoinfo_event(

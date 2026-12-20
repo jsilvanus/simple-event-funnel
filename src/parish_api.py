@@ -12,12 +12,22 @@ from .adapters import create_adapter
 from .auth import authenticate_parish_staff, get_parish_oidc_config
 from .database import db_manager
 from .media import read_media_bytes, save_uploaded_image
+from .native_events import (
+    NativeEventError,
+    create_native_event,
+    delete_native_event,
+    record_to_detail,
+    require_sieve_collection,
+    update_native_event,
+)
 from .models import (
     EventDetail,
     EventTargetOverride,
     EventTargetOverrideRequest,
     MediaAsset,
     MenoinfoCredentialsUpdate,
+    NativeEventCreateRequest,
+    NativeEventPatchRequest,
     MenoinfoCredentialsView,
     LinkedEventsCredentialsUpdate,
     LinkedEventsCredentialsView,
@@ -261,7 +271,7 @@ async def _load_events_for_tenant(tenant: TenantConfig, src: SourceConfig) -> Li
     events = await db_manager.get_all_events(tenant_id=skey)
     if not events:
         try:
-            adapter = create_adapter(_source_as_tenant(tenant, src))
+            adapter = create_adapter(_source_as_tenant(tenant, src), skey)
             events, raw_items = await adapter.fetch_events()
             await db_manager.save_events(events, raw_items, tenant_id=skey)
         except Exception as exc:
@@ -554,7 +564,7 @@ async def parish_sync_events(
     targets = [resolve_source(tenant, source)] if (source or "").strip() else effective_sources(tenant)
     total = 0
     for src in targets:
-        adapter = create_adapter(_source_as_tenant(tenant, src))
+        adapter = create_adapter(_source_as_tenant(tenant, src), storage_key(tenant, src))
         normalized, raw_items = await adapter.fetch_events()
         await db_manager.save_events(normalized, raw_items, tenant_id=storage_key(tenant, src))
         total += len(normalized)
@@ -681,6 +691,79 @@ async def parish_get_event_detail(
         "overrides": {ov.target_id: ov.model_copy(update={"event_id": event_id}).model_dump() for ov in overrides},
         "logs": [lg.model_copy(update={"event_id": event_id}).model_dump() for lg in logs],
     }
+
+
+def _native_collection(tenant: TenantConfig, source: Optional[str]) -> tuple:
+    """The collection a native-event write targets: must exist, be enabled, and be of type 'sieve'."""
+    src = resolve_source(tenant, source)
+    try:
+        require_sieve_collection(src.type)
+    except NativeEventError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    return src, storage_key(tenant, src)
+
+
+def _native_http_error(exc: NativeEventError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+def _native_actor(ctx: Dict[str, Any]) -> str:
+    user = (ctx.get("auth") or {}).get("user") or {}
+    return str(user.get("email") or user.get("sub") or "parish-staff")
+
+
+def _native_event_response(tenant: TenantConfig, src: SourceConfig, record) -> Dict[str, Any]:
+    detail = record_to_detail(record, tenant.name)
+    return {"event": {**detail.model_dump(), "source": src.id}, "source": src.id}
+
+
+@router.post("/api/v1/parish/{tenant_id}/events", status_code=201)
+async def parish_create_native_event(
+    payload: NativeEventCreateRequest,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Sieve (own events) collection. Omitted = default collection."),
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    """Creates an event in a Sieve-native collection. Imported collections (Katrina, Kirkon tapahtumat) reject it."""
+    tenant: TenantConfig = ctx["tenant"]
+    src, key = _native_collection(tenant, source)
+    try:
+        record = await create_native_event(key, payload.model_dump(exclude_unset=True), _native_actor(ctx))
+    except NativeEventError as exc:
+        raise _native_http_error(exc)
+    return _native_event_response(tenant, src, record)
+
+
+@router.put("/api/v1/parish/{tenant_id}/events/{event_id}")
+async def parish_update_native_event(
+    event_id: str,
+    payload: NativeEventPatchRequest,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Sieve (own events) collection. Omitted = default collection."),
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    """Partial update of a Sieve-native event. Omitted fields are kept; null clears an optional field."""
+    tenant: TenantConfig = ctx["tenant"]
+    src, key = _native_collection(tenant, source)
+    try:
+        record = await update_native_event(key, event_id, payload.model_dump(exclude_unset=True), _native_actor(ctx))
+    except NativeEventError as exc:
+        raise _native_http_error(exc)
+    return _native_event_response(tenant, src, record)
+
+
+@router.delete("/api/v1/parish/{tenant_id}/events/{event_id}")
+async def parish_delete_native_event(
+    event_id: str,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Sieve (own events) collection. Omitted = default collection."),
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
+    """Soft-deletes a Sieve-native event; it disappears from the collection and its publish history is kept."""
+    tenant: TenantConfig = ctx["tenant"]
+    src, key = _native_collection(tenant, source)
+    try:
+        await delete_native_event(key, event_id)
+    except NativeEventError as exc:
+        raise _native_http_error(exc)
+    return {"deleted": True, "event_id": event_id, "source": src.id}
 
 
 @router.get("/api/v1/parish/{tenant_id}/targets", response_model=List[PublishTargetView])

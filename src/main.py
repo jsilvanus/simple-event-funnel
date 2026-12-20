@@ -48,6 +48,7 @@ from .models import (
 )
 from .katrina_client import mask_token, parse_katrina_base_url, redact_error
 from .adapters import EventSourceAdapter, HELSINKI_TZ, LinkedEventsAdapter, create_adapter
+from .native_events import register_invalidator as register_native_invalidator
 from .linked_events import LinkedEventWrite, LinkedEventsError
 from .sources import (
     SOURCE_QUERY_PARAM,
@@ -93,7 +94,15 @@ logger = logging.getLogger("simple-event-funnel")
 _tenant_adapters: Dict[str, EventSourceAdapter] = {}
 _l1_cache: Dict[str, List[EventDetail]] = {}
 _l1_timestamps: Dict[str, datetime] = {}
+
 L1_CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "120"))
+def _drop_l1_cache(key: str) -> None:
+    """Sieve-native writes drop the L1 cache of their collection (see native_events.py)."""
+    _l1_cache.pop(key, None)
+    _l1_timestamps.pop(key, None)
+
+
+register_native_invalidator(_drop_l1_cache)
 
 ADMIN_HTML_PATH = FilePath(__file__).resolve().parent / "static" / "admin.html"
 PARISH_HTML_PATH = FilePath(__file__).resolve().parent / "static" / "parish.html"
@@ -105,7 +114,7 @@ def get_source_adapter(tenant: TenantConfig, source: SourceConfig) -> EventSourc
     view = source_view(tenant, source)
     adapter = _tenant_adapters.get(key)
     if adapter is None or not adapter.matches_tenant(view):
-        adapter = create_adapter(view)
+        adapter = create_adapter(view, key)
         _tenant_adapters[key] = adapter
     return adapter
 
@@ -1893,7 +1902,7 @@ async def admin_test_tenant(tenant_id: str):
 
     async def _test_one(src: SourceConfig) -> Dict[str, Any]:
         try:
-            return await create_adapter(source_view(t, src)).test_connection()
+            return await create_adapter(source_view(t, src), storage_key(t, src)).test_connection()
         except Exception as exc:
             return {
                 "ok": False, "reachable": False, "mock_mode": False, "events_count": 0,
