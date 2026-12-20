@@ -184,6 +184,7 @@
     <div class="actions">
       <select id="tenantSelector" aria-label="Select parish" class="hidden" style="width:auto;"></select>
       <button id="syncBtn" type="button">Sync Now</button>
+      <button id="newEventBtn" type="button" class="hidden">New event</button>
       <button id="settingsBtn" type="button">Parish Settings</button>
       <button id="targetsBtn" type="button">Targets &amp; Tokens</button>
       <button id="logsBtn" type="button">Publish Log</button>
@@ -489,6 +490,63 @@
     </div>
   </dialog>
 
+  <!-- Sieve (own events) collections only: create or edit a Sieve-native event -->
+  <dialog id="nativeEventDialog" aria-labelledby="nativeEventTitle">
+    <form id="nativeEventForm">
+      <div class="modal-head">
+        <h2 id="nativeEventTitle">New event</h2>
+        <button type="button" onclick="document.getElementById('nativeEventDialog').close()">Close</button>
+      </div>
+      <div class="modal-body">
+        <div id="nativeEventNotice" class="status-msg hidden" role="status"></div>
+        <input type="hidden" id="neId">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.6rem 0.9rem;">
+          <div style="grid-column:1 / -1;">
+            <label for="neTitle">Title *</label>
+            <input id="neTitle" type="text" required maxlength="300">
+          </div>
+          <div>
+            <label for="neStart">Start *</label>
+            <input id="neStart" type="datetime-local" required>
+          </div>
+          <div>
+            <label for="neEnd">End</label>
+            <input id="neEnd" type="datetime-local">
+          </div>
+          <div>
+            <label for="neVenue">Venue</label>
+            <input id="neVenue" type="text" maxlength="200">
+          </div>
+          <div>
+            <label for="neVenueAddress">Address</label>
+            <input id="neVenueAddress" type="text" maxlength="300">
+          </div>
+          <div>
+            <label for="neCategory">Category</label>
+            <input id="neCategory" type="text" maxlength="100" placeholder="Yleinen">
+          </div>
+          <div>
+            <label for="neUrl">Link (https://…)</label>
+            <input id="neUrl" type="url" maxlength="2000">
+          </div>
+          <div style="grid-column:1 / -1;">
+            <label for="neDescription">Description</label>
+            <textarea id="neDescription" rows="5" maxlength="5000"></textarea>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <div class="actions">
+          <button id="neDeleteBtn" type="button" class="hidden">Delete event</button>
+        </div>
+        <div class="actions">
+          <button type="button" onclick="document.getElementById('nativeEventDialog').close()">Cancel</button>
+          <button id="neSaveBtn" class="primary" type="submit">Save</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     const pathParts = window.location.pathname.replace(/\/+$/, '').split('/');
     const parishIdx = pathParts.indexOf('parish');
@@ -748,6 +806,7 @@
       }
       renderCollectionTabs();
       updateSourceBadge();
+      updateNativeControls();
       renderEventsTable();
     }
 
@@ -772,7 +831,7 @@
             <td><strong>${escapeHtml(ev.title)}</strong><div class="muted">${escapeHtml(ev.category)}</div></td>
             <td>${escapeHtml(ev.venue)}</td>
             <td><div class="pills">${pills || '<span class="muted">No targets configured</span>'}</div></td>
-            <td><button type="button" onclick="openEventModal('${escapeHtml(ev.id)}')">Inspect &amp; Publish</button></td>
+            <td><button type="button" onclick="openEventModal('${escapeHtml(ev.id)}')">Inspect &amp; Publish</button>${nativeRowButtons(ev.id)}</td>
           </tr>`;
         }).join('');
       }
@@ -1319,6 +1378,112 @@
       state.bearerKey = '';
       checkAuthAndLoad();
     };
+
+    // Sieve-native events: only in a 'sieve' (own events) collection. Writes carry ?source= explicitly.
+    function activeSourceType() {
+      const s = (state.sources || []).find(x => x.id === state.sourceId);
+      return s ? s.type : null;
+    }
+    function isNativeActive() { return activeSourceType() === 'sieve'; }
+    function canWriteNative() { return isNativeActive() && state.perms && state.perms.has('write'); }
+
+    function updateNativeControls() {
+      document.getElementById('newEventBtn').classList.toggle('hidden', !canWriteNative());
+    }
+
+    function nativeRowButtons(eventId) {
+      if (!canWriteNative()) return '';
+      return ` <button type="button" data-native-action="edit" data-id="${escapeHtml(eventId)}">Edit</button>` +
+             ` <button type="button" data-native-action="delete" data-id="${escapeHtml(eventId)}">Delete</button>`;
+    }
+
+    function nativeUrl(eventId) {
+      const base = `/api/v1/parish/${encodeURIComponent(tenantId)}/events`;
+      const path = eventId ? `${base}/${encodeURIComponent(eventId)}` : base;
+      return state.sourceId ? `${path}?source=${encodeURIComponent(state.sourceId)}` : path;
+    }
+
+    function openNativeEventDialog(eventId) {
+      const form = document.getElementById('nativeEventForm');
+      form.reset();
+      document.getElementById('nativeEventNotice').classList.add('hidden');
+      document.getElementById('neId').value = eventId || '';
+      document.getElementById('nativeEventTitle').textContent = eventId ? 'Edit event' : 'New event';
+      document.getElementById('neDeleteBtn').classList.toggle('hidden', !eventId);
+      if (eventId) {
+        const row = state.events.find(r => r.event.id === eventId);
+        if (!row) { showNotice('Event not found in the current list.', true); return; }
+        const ev = row.event;
+        // Server times carry the Helsinki offset, so the first 16 characters are the local wall time.
+        document.getElementById('neTitle').value = ev.title || '';
+        document.getElementById('neStart').value = (ev.start_time || '').slice(0, 16);
+        document.getElementById('neEnd').value = (ev.end_time || '').slice(0, 16);
+        document.getElementById('neVenue').value = ev.venue || '';
+        document.getElementById('neVenueAddress').value = ev.venue_address || '';
+        document.getElementById('neCategory').value = (ev.categories && ev.categories[0]) || '';
+        document.getElementById('neUrl').value = ev.link_url || '';
+        document.getElementById('neDescription').value = ev.description_clean || '';
+      }
+      document.getElementById('nativeEventDialog').showModal();
+    }
+
+    function showNativeNotice(msg, isErr) {
+      const el = document.getElementById('nativeEventNotice');
+      el.textContent = msg;
+      el.className = 'status-msg ' + (isErr ? 'err' : 'ok');
+    }
+
+    async function saveNativeEvent(e) {
+      e.preventDefault();
+      const eventId = document.getElementById('neId').value;
+      const val = id => document.getElementById(id).value.trim();
+      const payload = {
+        title: val('neTitle'),
+        start_time: val('neStart'),
+        end_time: val('neEnd') || null,
+        venue: val('neVenue') || null,
+        venue_address: val('neVenueAddress') || null,
+        category: val('neCategory') || null,
+        url: val('neUrl') || null,
+        description: document.getElementById('neDescription').value.trim() || null,
+      };
+      try {
+        await apiFetch(nativeUrl(eventId), {
+          method: eventId ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        document.getElementById('nativeEventDialog').close();
+        showNotice(eventId ? 'Event updated.' : 'Event created.');
+        await loadEvents();
+      } catch (err) {
+        showNativeNotice(err.message, true);
+      }
+    }
+
+    async function deleteNativeEvent(eventId) {
+      const row = state.events.find(r => r.event.id === eventId);
+      const title = row ? row.event.title : eventId;
+      if (!window.confirm(`Delete "${title}"?`)) return;
+      try {
+        await apiFetch(nativeUrl(eventId), { method: 'DELETE' });
+        document.getElementById('nativeEventDialog').close();
+        showNotice('Event deleted.');
+        await loadEvents();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    }
+
+    document.getElementById('nativeEventForm').addEventListener('submit', saveNativeEvent);
+    document.getElementById('newEventBtn').onclick = () => openNativeEventDialog(null);
+    document.getElementById('neDeleteBtn').onclick = () => deleteNativeEvent(document.getElementById('neId').value);
+    document.getElementById('eventsTbody').addEventListener('click', e => {
+      const btn = e.target.closest('button[data-native-action]');
+      if (!btn) return;
+      if (btn.dataset.nativeAction === 'edit') openNativeEventDialog(btn.dataset.id);
+      if (btn.dataset.nativeAction === 'delete') deleteNativeEvent(btn.dataset.id);
+    });
 
     checkAuthAndLoad().catch(e => showNotice(e.message, true));
   </script>

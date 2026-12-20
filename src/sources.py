@@ -27,6 +27,7 @@ SOURCE_TYPE_META = {
     "katrina": {"label": "Katrina", "typical_days": None},
     "kirkon-tapahtumat": {"label": "Kirkon tapahtumat", "typical_days": 7},
     "linked-events": {"label": "Linked Events", "typical_days": None},
+    "sieve": {"label": "Sieve (own events)", "typical_days": None},
 }
 
 # Id given to the legacy source synthesized from the flat TenantConfig fields.

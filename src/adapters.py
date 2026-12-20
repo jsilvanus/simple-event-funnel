@@ -13,6 +13,7 @@ from .katrina_client import KatrinaClient, redact_error, KATRINA_BASE_URL, KATRI
 from .maps import MapsNotSupported, MapUpstreamError  # noqa: F401  (re-exported for existing imports)
 from .models import EventCreateRequest, EventCreateResult, EventDetail, RoomReservation, SlideSnippets, TenantConfig
 from .normalizer import clean_html_text, format_date_display, format_time_display, normalize_event
+from .native_events import SIEVE_SOURCE_TYPE, list_native_details
 
 logger = logging.getLogger("simple-event-funnel.adapters")
 HELSINKI_TZ = ZoneInfo("Europe/Helsinki")
@@ -905,17 +906,93 @@ class MenoinfoAdapter(EventSourceAdapter):
         ]
 
 
+class SieveAdapter(EventSourceAdapter):
+    """
+    Sieve's own events: a collection whose events were created inside Sieve (sieve_native_events table).
+    No upstream: reads come from the table, writes go through native_events.py (parish routes and MCP).
+    `collection_key` is the collection's storage key ('<tenant>' or '<tenant>/<source>'); it defaults to the
+    tenant id, which is right for tenants without explicit sources.
+    """
+
+    source_type = SIEVE_SOURCE_TYPE
+    supports_write = True
+
+    def __init__(self, tenant: TenantConfig, collection_key: Optional[str] = None):
+        self.tenant_id = tenant.id
+        self.tenant_name = tenant.name
+        self.collection_key = collection_key or tenant.id
+        self._last_successful_sync: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+        self._is_online = False
+
+    def matches_tenant(self, tenant: TenantConfig) -> bool:
+        return tenant.source_type == SIEVE_SOURCE_TYPE and tenant.id == self.tenant_id and tenant.name == self.tenant_name
+
+    async def fetch_events(self) -> Tuple[List[EventDetail], Optional[List[Any]]]:
+        events = await list_native_details(self.collection_key, self.tenant_name)
+        self._is_online = True
+        self._last_successful_sync = datetime.now()
+        self._last_error = None
+        return events, [e.model_dump() for e in events]
+
+    async def fetch_main_groups(self) -> List[Dict[str, str]]:
+        return [{"id": "1", "paaryhma": self.tenant_name}]
+
+    async def test_connection(self) -> Dict[str, Any]:
+        started = time.perf_counter()
+        try:
+            events, _ = await self.fetch_events()
+            groups = await self.fetch_main_groups()
+            return {
+                "ok": True,
+                "reachable": True,
+                "mock_mode": False,
+                "events_count": len(events),
+                "main_groups_count": len(groups),
+                "main_groups": groups,
+                "sample_events": [e.title for e in events[:5]],
+                "response_time_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reachable": False,
+                "mock_mode": False,
+                "events_count": 0,
+                "main_groups_count": 0,
+                "main_groups": [],
+                "sample_events": [],
+                "response_time_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "error": redact_error(exc),
+            }
+
+    def get_health(self) -> Dict[str, Any]:
+        return {
+            "reachable": self._is_online,
+            "last_successful_sync": self._last_successful_sync.isoformat() if self._last_successful_sync else None,
+            "last_error": self._last_error,
+            "configured": True,
+            "mock_mode": False,
+        }
+
+
 ADAPTER_REGISTRY = {
     "katrina": KatrinaAdapter,
     "kirkon-tapahtumat": KirkonTapahtumatAdapter,
     "linked-events": LinkedEventsAdapter,
     "menoinfo": MenoinfoAdapter,
     "townbase": MenoinfoAdapter,
+    "sieve": SieveAdapter,
 }
 
 
-def create_adapter(tenant: TenantConfig) -> EventSourceAdapter:
+def create_adapter(tenant: TenantConfig, collection_key: Optional[str] = None) -> EventSourceAdapter:
+    """Adapter for a tenant view. `collection_key` (storage key of the collection) matters only for the
+    sieve type, which keeps its events per collection; other adapters ignore it."""
     adapter_cls = ADAPTER_REGISTRY.get(tenant.source_type)
     if adapter_cls is None:
         raise ValueError(f"Unsupported event source_type: '{tenant.source_type}'")
+    if adapter_cls is SieveAdapter:
+        return SieveAdapter(tenant, collection_key)
     return adapter_cls(tenant)
