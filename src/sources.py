@@ -162,3 +162,41 @@ def find_event(events: Iterable[EventDetail], event_id: str) -> Optional[EventDe
         if ev.id == event_id:
             return ev
     return None
+
+
+# Separator between a non-default collection's id and its raw event id in storage keys.
+EVENT_KEY_SEPARATOR = "|"
+
+
+def is_default_source(tenant: TenantConfig, source: SourceConfig) -> bool:
+    default = default_source(tenant)
+    return default is not None and default.id == source.id
+
+
+def event_key(tenant: TenantConfig, source: SourceConfig, raw_id: str) -> str:
+    """Storage key of an event id inside one collection, used for overrides, publish state and publish logs.
+
+    The default collection keeps the raw id (existing data is unchanged). Every other collection gets
+    '<source id>|<raw id>', so the same raw id in two collections never shares an override or a log."""
+    if is_default_source(tenant, source):
+        return raw_id
+    return f"{source.id}{EVENT_KEY_SEPARATOR}{raw_id}"
+
+
+def raw_event_id(tenant: TenantConfig, source: SourceConfig, key: str) -> str:
+    """The collection's own event id for a storage key (inverse of event_key)."""
+    if is_default_source(tenant, source):
+        return key
+    prefix = f"{source.id}{EVENT_KEY_SEPARATOR}"
+    return key[len(prefix):] if key.startswith(prefix) else key
+
+
+def key_belongs_to_source(tenant: TenantConfig, source: SourceConfig, key: str) -> bool:
+    """Whether a stored event key (e.g. of a publish log) belongs to the collection.
+    The default collection owns every key without another configured collection's prefix."""
+    if not is_default_source(tenant, source):
+        return key.startswith(f"{source.id}{EVENT_KEY_SEPARATOR}")
+    return not any(
+        s.id != source.id and key.startswith(f"{s.id}{EVENT_KEY_SEPARATOR}")
+        for s in configured_sources(tenant)
+    )

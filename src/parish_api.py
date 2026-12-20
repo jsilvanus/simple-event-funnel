@@ -36,7 +36,19 @@ from .models import (
     TenantConfig,
     UserServiceCredential,
 )
-from .sources import configured_sources, effective_sources, storage_key
+from .sources import (
+    SOURCE_QUERY_PARAM,
+    configured_sources,
+    default_source,
+    effective_sources,
+    event_key,
+    find_event,
+    key_belongs_to_source,
+    raw_event_id,
+    resolve_source,
+    source_type_label,
+    storage_key,
+)
 from .targets import create_target_adapter
 
 logger = logging.getLogger("simple-event-funnel.parish")
@@ -242,29 +254,42 @@ def _build_parish_sources_view(tenant: TenantConfig) -> Dict[str, Any]:
     }
 
 
-async def _load_events_for_tenant(tenant: TenantConfig) -> List[EventDetail]:
-    sources = effective_sources(tenant)
-    if not sources:
-        return []
-    all_events: List[EventDetail] = []
-    seen_ids = set()
-    for src in sources:
-        skey = storage_key(tenant, src)
-        events = await db_manager.get_all_events(tenant_id=skey)
-        if not events:
-            try:
-                adapter = create_adapter(_source_as_tenant(tenant, src))
-                events, raw_items = await adapter.fetch_events()
-                await db_manager.save_events(events, raw_items, tenant_id=skey)
-            except Exception as exc:
-                logger.warning("Failed loading source=%s for tenant=%s: %s", src.id, tenant.id, exc)
-                events = []
-        for ev in events:
-            if ev.id not in seen_ids:
-                seen_ids.add(ev.id)
-                all_events.append(ev)
-    all_events.sort(key=lambda x: x.start_time)
-    return all_events
+async def _load_events_for_tenant(tenant: TenantConfig, src: SourceConfig) -> List[EventDetail]:
+    """Events of ONE collection. Collections are never merged: each has its own cache key and its own ids.
+    Served from the cache; fetched from the upstream when the cache is empty."""
+    skey = storage_key(tenant, src)
+    events = await db_manager.get_all_events(tenant_id=skey)
+    if not events:
+        try:
+            adapter = create_adapter(_source_as_tenant(tenant, src))
+            events, raw_items = await adapter.fetch_events()
+            await db_manager.save_events(events, raw_items, tenant_id=skey)
+        except Exception as exc:
+            logger.warning("Failed loading source=%s for tenant=%s: %s", src.id, tenant.id, exc)
+            events = []
+    return sorted(events, key=lambda x: x.start_time)
+
+
+async def _collection_views(tenant: TenantConfig) -> List[Dict[str, Any]]:
+    """The tenant's event collections as the parish UI shows them: label, default, enabled and live."""
+    default = default_source(tenant)
+    views: List[Dict[str, Any]] = []
+    for src in configured_sources(tenant):
+        info = await db_manager.get_sync_status(tenant_id=storage_key(tenant, src))
+        failing = info.get("status") in ("error", "degraded")
+        try:
+            configured = bool(create_adapter(_source_as_tenant(tenant, src)).is_configured)
+        except ValueError:
+            configured = False
+        views.append({
+            "id": src.id,
+            "type": src.type,
+            "label": source_type_label(src.type),
+            "default": default is not None and default.id == src.id,
+            "enabled": bool(src.enabled),
+            "live": bool(src.enabled and configured and not failing),
+        })
+    return views
 
 
 @router.get("/api/v1/parish/{tenant_id}/auth/status")
@@ -517,10 +542,18 @@ async def update_parish_source_credentials(
 
 
 @router.post("/api/v1/parish/{tenant_id}/sync", response_model=SyncResult)
-async def parish_sync_events(ctx: Dict[str, Any] = Depends(require_parish_write)):
+async def parish_sync_events(
+    source: Optional[str] = Query(
+        None,
+        alias=SOURCE_QUERY_PARAM,
+        description="Sync only this collection (source id). Omitted = every enabled collection.",
+    ),
+    ctx: Dict[str, Any] = Depends(require_parish_write),
+):
     tenant: TenantConfig = ctx["tenant"]
+    targets = [resolve_source(tenant, source)] if (source or "").strip() else effective_sources(tenant)
     total = 0
-    for src in effective_sources(tenant):
+    for src in targets:
         adapter = create_adapter(_source_as_tenant(tenant, src))
         normalized, raw_items = await adapter.fetch_events()
         await db_manager.save_events(normalized, raw_items, tenant_id=storage_key(tenant, src))
@@ -542,12 +575,14 @@ async def parish_list_events(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
     target_status: Optional[str] = Query(None, description="all|unpublished|draft|published|failed"),
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     page: int = Query(1, ge=1),
     limit: int = Query(25, ge=1, le=200),
     ctx: Dict[str, Any] = Depends(require_parish_read),
 ):
     tenant: TenantConfig = ctx["tenant"]
-    events = await _load_events_for_tenant(tenant)
+    src = resolve_source(tenant, source)
+    events = await _load_events_for_tenant(tenant, src)
     targets = await db_manager.list_targets(tenant.id)
     overrides = await db_manager.list_overrides_for_tenant(tenant.id)
     logs = await db_manager.list_publish_logs(tenant.id, limit=500)
@@ -576,10 +611,11 @@ async def parish_list_events(
         if end_date and ev.start_time[:10] > end_date:
             continue
 
+        ekey = event_key(tenant, src, ev.id)
         target_states: Dict[str, Dict[str, Any]] = {}
         for tgt in targets:
-            ov = ov_map.get((ev.id, tgt.id))
-            lg = latest_log_map.get((ev.id, tgt.id))
+            ov = ov_map.get((ekey, tgt.id))
+            lg = latest_log_map.get((ekey, tgt.id))
             target_states[tgt.id] = {
                 "target_id": tgt.id,
                 "target_name": tgt.name,
@@ -606,7 +642,7 @@ async def parish_list_events(
                 continue
 
         filtered.append({
-            "event": ev.model_dump(),
+            "event": {**ev.model_dump(), "source": src.id},
             "targets": target_states,
         })
 
@@ -618,6 +654,8 @@ async def parish_list_events(
         "page": page,
         "limit": limit,
         "has_next": (offset + limit) < total,
+        "source": src.id,
+        "sources": await _collection_views(tenant),
         "items": items,
     }
 
@@ -625,19 +663,23 @@ async def parish_list_events(
 @router.get("/api/v1/parish/{tenant_id}/events/{event_id}")
 async def parish_get_event_detail(
     event_id: str,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     ctx: Dict[str, Any] = Depends(require_parish_read),
 ):
     tenant: TenantConfig = ctx["tenant"]
-    events = await _load_events_for_tenant(tenant)
-    found = next((ev for ev in events if ev.id == event_id), None)
+    src = resolve_source(tenant, source)
+    events = await _load_events_for_tenant(tenant, src)
+    found = find_event(events, event_id)
     if not found:
         raise HTTPException(status_code=404, detail=f"Event '{event_id}' not found.")
-    overrides = await db_manager.list_overrides_for_event(tenant.id, event_id)
-    logs = await db_manager.list_publish_logs(tenant.id, event_id=event_id, limit=50)
+    key = event_key(tenant, src, event_id)
+    overrides = await db_manager.list_overrides_for_event(tenant.id, key)
+    logs = await db_manager.list_publish_logs(tenant.id, event_id=key, limit=50)
     return {
-        "event": found.model_dump(),
-        "overrides": {ov.target_id: ov.model_dump() for ov in overrides},
-        "logs": [lg.model_dump() for lg in logs],
+        "event": {**found.model_dump(), "source": src.id},
+        "source": src.id,
+        "overrides": {ov.target_id: ov.model_copy(update={"event_id": event_id}).model_dump() for ov in overrides},
+        "logs": [lg.model_copy(update={"event_id": event_id}).model_dump() for lg in logs],
     }
 
 
@@ -948,9 +990,11 @@ async def parish_save_override(
     event_id: str,
     target_id: str,
     payload: EventTargetOverrideRequest,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     ctx: Dict[str, Any] = Depends(require_parish_write),
 ):
     tenant: TenantConfig = ctx["tenant"]
+    src = resolve_source(tenant, source)
     target = await db_manager.get_target(tenant.id, target_id)
     if not target:
         raise HTTPException(status_code=404, detail=f"Target '{target_id}' not found.")
@@ -959,7 +1003,7 @@ async def parish_save_override(
     updated_by = user.get("email") or user.get("sub")
     ov = EventTargetOverride(
         tenant_id=tenant.id,
-        event_id=event_id,
+        event_id=event_key(tenant, src, event_id),
         target_id=target_id,
         included=payload.included,
         publish_state=payload.publish_state,
@@ -976,16 +1020,20 @@ async def parish_save_override(
         extra_fields=payload.extra_fields,
         updated_by=updated_by,
     )
-    return await db_manager.upsert_override(ov)
+    saved = await db_manager.upsert_override(ov)
+    return saved.model_copy(update={"event_id": event_id})
 
 
 @router.delete("/api/v1/parish/{tenant_id}/events/{event_id}/overrides/{target_id}")
 async def parish_delete_override(
     event_id: str,
     target_id: str,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     ctx: Dict[str, Any] = Depends(require_parish_write),
 ):
-    deleted = await db_manager.delete_override(ctx["tenant"].id, event_id, target_id)
+    tenant: TenantConfig = ctx["tenant"]
+    src = resolve_source(tenant, source)
+    deleted = await db_manager.delete_override(tenant.id, event_key(tenant, src, event_id), target_id)
     return {"ok": True, "deleted": deleted}
 
 
@@ -994,18 +1042,20 @@ async def parish_preview_payload(
     event_id: str,
     target_id: str,
     mode: Optional[str] = Query(None, description="Optional 'draft' or 'published' override"),
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     ctx: Dict[str, Any] = Depends(require_parish_read),
 ):
     tenant: TenantConfig = ctx["tenant"]
+    src = resolve_source(tenant, source)
     target = await db_manager.get_target(tenant.id, target_id)
     if not target:
         raise HTTPException(status_code=404, detail=f"Target '{target_id}' not found.")
-    events = await _load_events_for_tenant(tenant)
-    event = next((ev for ev in events if ev.id == event_id), None)
+    events = await _load_events_for_tenant(tenant, src)
+    event = find_event(events, event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event '{event_id}' not found.")
 
-    ov = await db_manager.get_override(tenant.id, event_id, target_id)
+    ov = await db_manager.get_override(tenant.id, event_key(tenant, src, event_id), target_id)
     requested_state = mode if mode in ("draft", "published") else (ov.publish_state if ov else target.default_publish_state)
     adapter = create_target_adapter(target)
     pub_state = adapter.effective_publish_state(requested_state)  # type: ignore[arg-type]
@@ -1013,6 +1063,7 @@ async def parish_preview_payload(
         "target_id": target.id,
         "target_type": target.target_type,
         "publish_state": pub_state,
+        "source": src.id,
         "enforce_draft_only": adapter.enforce_draft_only,
         "payload": adapter.build_payload(event, ov, pub_state),
     }
@@ -1023,9 +1074,14 @@ async def parish_upload_media(
     request: Request,
     file: UploadFile = File(...),
     event_id: Optional[str] = Form(None),
+    source: Optional[str] = Form(None, alias=SOURCE_QUERY_PARAM, description="Collection of event_id (source id). Omitted = default collection."),
     ctx: Dict[str, Any] = Depends(require_parish_write),
 ):
     tenant: TenantConfig = ctx["tenant"]
+    stored_event_key: Optional[str] = None
+    if event_id:
+        src = resolve_source(tenant, source)
+        stored_event_key = event_key(tenant, src, event_id)
     user = ctx["auth"].get("user") or {}
     created_by = user.get("email") or user.get("sub")
     data = await file.read()
@@ -1037,7 +1093,7 @@ async def parish_upload_media(
     try:
         return await save_uploaded_image(
             tenant_id=tenant.id,
-            event_id=event_id,
+            event_id=stored_event_key,
             filename=file.filename or "image",
             content_type=file.content_type or "application/octet-stream",
             data=data,
@@ -1063,13 +1119,17 @@ async def get_media_asset_bytes(asset_id: str):
 async def parish_publish_event(
     event_id: str,
     payload: PublishRequest,
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     ctx: Dict[str, Any] = Depends(require_parish_write),
 ):
     tenant: TenantConfig = ctx["tenant"]
-    events = await _load_events_for_tenant(tenant)
-    event = next((ev for ev in events if ev.id == event_id), None)
+    src = resolve_source(tenant, source)
+    events = await _load_events_for_tenant(tenant, src)
+    event = find_event(events, event_id)
     if not event:
         raise HTTPException(status_code=404, detail=f"Event '{event_id}' not found.")
+    # Overrides, publish state and logs are keyed per collection; the payload always uses the raw event.
+    key = event_key(tenant, src, event_id)
 
     user = ctx["auth"].get("user") or {}
     triggered_by = user.get("email") or user.get("sub")
@@ -1081,7 +1141,7 @@ async def parish_publish_event(
             results.append({"target_id": target_id, "ok": False, "error": "Target not found or disabled."})
             continue
 
-        ov = await db_manager.get_override(tenant.id, event_id, target_id)
+        ov = await db_manager.get_override(tenant.id, key, target_id)
         if ov and not ov.included:
             results.append({"target_id": target_id, "ok": False, "skipped": True, "error": "Event is excluded for this target."})
             continue
@@ -1115,7 +1175,7 @@ async def parish_publish_event(
             })
             continue
 
-        prev_logs = await db_manager.list_publish_logs(tenant.id, event_id=event_id, target_id=target_id, status="success", limit=1)
+        prev_logs = await db_manager.list_publish_logs(tenant.id, event_id=key, target_id=target_id, status="success", limit=1)
         existing_ext_id = prev_logs[0].external_event_id if prev_logs else None
         action = "draft" if pub_state == "draft" else ("update" if existing_ext_id else "publish")
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1124,7 +1184,7 @@ async def parish_publish_event(
             PublishLogEntry(
                 id=log_id,
                 tenant_id=tenant.id,
-                event_id=event_id,
+                event_id=key,
                 target_id=target_id,
                 action=action,  # type: ignore[arg-type]
                 status="pending",
@@ -1140,7 +1200,7 @@ async def parish_publish_event(
             entry = PublishLogEntry(
                 id=log_id,
                 tenant_id=tenant.id,
-                event_id=event_id,
+                event_id=key,
                 target_id=target_id,
                 action=action,  # type: ignore[arg-type]
                 status="success",
@@ -1169,7 +1229,7 @@ async def parish_publish_event(
                     PublishLogEntry(
                         id=log_id,
                         tenant_id=tenant.id,
-                        event_id=event_id,
+                        event_id=key,
                         target_id=target_id,
                         action=action,  # type: ignore[arg-type]
                         status="failed",
@@ -1186,7 +1246,7 @@ async def parish_publish_event(
             entry = PublishLogEntry(
                 id=log_id,
                 tenant_id=tenant.id,
-                event_id=event_id,
+                event_id=key,
                 target_id=target_id,
                 action=action,  # type: ignore[arg-type]
                 status="failed",
@@ -1204,7 +1264,7 @@ async def parish_publish_event(
                 "error": str(exc),
             })
 
-    return {"event_id": event_id, "results": results}
+    return {"event_id": event_id, "source": src.id, "results": results}
 
 
 @router.get("/api/v1/parish/{tenant_id}/publish-logs", response_model=List[PublishLogEntry])
@@ -1212,13 +1272,21 @@ async def parish_list_publish_logs(
     event_id: Optional[str] = Query(None),
     target_id: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
+    source: Optional[str] = Query(None, alias=SOURCE_QUERY_PARAM, description="Event collection (source id). Omitted = default collection."),
     limit: int = Query(100, ge=1, le=500),
     ctx: Dict[str, Any] = Depends(require_parish_read),
 ):
-    return await db_manager.list_publish_logs(
-        ctx["tenant"].id,
-        event_id=event_id,
-        target_id=target_id,
-        status=status,
-        limit=limit,
-    )
+    tenant: TenantConfig = ctx["tenant"]
+    src = resolve_source(tenant, source)
+    if event_id:
+        logs = await db_manager.list_publish_logs(
+            tenant.id,
+            event_id=event_key(tenant, src, event_id),
+            target_id=target_id,
+            status=status,
+            limit=limit,
+        )
+    else:
+        logs = await db_manager.list_publish_logs(tenant.id, target_id=target_id, status=status, limit=500)
+        logs = [lg for lg in logs if key_belongs_to_source(tenant, src, lg.event_id)][:limit]
+    return [lg.model_copy(update={"event_id": raw_event_id(tenant, src, lg.event_id)}) for lg in logs]

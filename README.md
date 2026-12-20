@@ -55,6 +55,7 @@ Palvelu tarjoaa:
 - `GET /api/v1/sources?tenant=<id>` listaa kokoelmat: tyypin, nimen, oletusmerkinnän, `live`-tilan (käytössä, konfiguroitu eikä viimeisin synkronointi epäonnistunut), tyypillisen ennakointiajan (`horizon.typical_days`, Kirkon tapahtumat 7 päivää, Katrina `null` = vaihtelee) sekä välimuistin tapahtumamäärän ja ajanjakson.
 - Katrina ilman web-moduulia (paikkamerkki) ei ole live.
 - `POST /api/v1/sync` synkronoi jokaisen kokoelman erikseen. Yhden lähteen virhe ei estä muita, ja vastauksen `sources`-listassa on kunkin oma tulos.
+- Seurakunnan julkaisu-API ja -käyttöliittymä (`/api/v1/parish/{tenant}/...`, `/parish/{tenant}`) näyttävät kerralla yhden kokoelman: `?source=<id>` valitsee sen, ilman parametria käytetään oletuskokoelmaa. Kokoelmia ei yhdistetä, joten sama tapahtuma-id eri lähteissä ei häviä, ja ylikirjoitukset, julkaisutilat ja lokit ovat kokoelmakohtaisia (oletuskokoelman avaimet ovat ennallaan, muiden muotoa `<lähde>|<id>`). Käyttöliittymässä kokoelmien välilehdet näkyvät vain, kun vuokralaisella on useampi käytössä oleva lähde.
 - Admin-UI:n "Event sources" -osiossa lähteitä lisätään ja poistetaan. Salaisuudet näytetään maskattuina, ja tyhjä salaisuuskenttä päivityksessä säilyttää saman id:n tallennetun arvon.
 
 ## 🛠️ Paikallinen kehitys ja testaus

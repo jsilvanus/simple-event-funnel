@@ -34,7 +34,18 @@ from .models import (
     SourceConfig,
     TenantConfig,
 )
-from .sources import default_source, effective_sources, find_event, legacy_source, resolve_source, storage_key
+from .sources import (
+    configured_sources,
+    default_source,
+    effective_sources,
+    event_key,
+    find_event,
+    key_belongs_to_source,
+    legacy_source,
+    raw_event_id,
+    resolve_source,
+    storage_key,
+)
 from .targets import create_target_adapter
 
 logger = logging.getLogger("simple-event-funnel.mcp")
@@ -276,6 +287,7 @@ def _staff_read_tools() -> List[Dict[str, Any]]:
                     "target_id": {"type": "string", "description": "Filter by publish target ID"},
                     "status": {"type": "string", "description": "Filter by status ('success' or 'failed')"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                    **SOURCE_PROP,
                 },
                 "additionalProperties": False,
             },
@@ -939,17 +951,35 @@ async def _execute_tool(
         })
 
     if name == "list_publish_logs":
+        src_cfg, err = _source_arg(tenant_cfg, args)
+        if err is not None:
+            return err
+        assert src_cfg is not None
         limit = min(200, max(1, int(args.get("limit", 50))))
-        logs = await db_manager.list_publish_logs(
-            tenant_cfg.id,
-            event_id=args.get("event_id"),
-            target_id=args.get("target_id"),
-            status=args.get("status"),
-            limit=limit,
-        )
+        raw_event = str(args.get("event_id") or "").strip()
+        if raw_event:
+            logs = await db_manager.list_publish_logs(
+                tenant_cfg.id,
+                event_id=event_key(tenant_cfg, src_cfg, raw_event),
+                target_id=args.get("target_id"),
+                status=args.get("status"),
+                limit=limit,
+            )
+        else:
+            logs = await db_manager.list_publish_logs(
+                tenant_cfg.id,
+                target_id=args.get("target_id"),
+                status=args.get("status"),
+                limit=500,
+            )
+            logs = [lg for lg in logs if key_belongs_to_source(tenant_cfg, src_cfg, lg.event_id)][:limit]
         return _ok_result({
             "tenant": tenant_cfg.id,
-            "logs": [lg.model_dump() for lg in logs],
+            "source": src_cfg.id,
+            "logs": [
+                lg.model_copy(update={"event_id": raw_event_id(tenant_cfg, src_cfg, lg.event_id)}).model_dump()
+                for lg in logs
+            ],
         })
 
     if name == "create_menoinfo_event":
@@ -1086,8 +1116,12 @@ async def _publish_event_to_target(
     mode_override: Optional[str] = None,
     dry_run: bool = False,
     auth_ctx: Optional[Dict[str, Any]] = None,
+    source: Optional[SourceConfig] = None,
 ) -> Dict[str, Any]:
-    ov = await db_manager.get_override(tenant_cfg.id, event.id, target.id)
+    # Overrides, publish state and logs are keyed per collection (event_key); the payload uses the raw event.
+    src = source or default_source(tenant_cfg) or legacy_source(tenant_cfg)
+    key = event_key(tenant_cfg, src, event.id)
+    ov = await db_manager.get_override(tenant_cfg.id, key, target.id)
     if ov and not ov.included:
         return {"target_id": target.id, "ok": False, "skipped": True, "error": "Event is excluded for this target."}
 
@@ -1114,7 +1148,7 @@ async def _publish_event_to_target(
         }
 
     prev_logs = await db_manager.list_publish_logs(
-        tenant_cfg.id, event_id=event.id, target_id=target.id, status="success", limit=1
+        tenant_cfg.id, event_id=key, target_id=target.id, status="success", limit=1
     )
     existing_ext_id = prev_logs[0].external_event_id if prev_logs else None
     action = "draft" if pub_state == "draft" else ("update" if existing_ext_id else "publish")
@@ -1124,7 +1158,7 @@ async def _publish_event_to_target(
         PublishLogEntry(
             id=log_id,
             tenant_id=tenant_cfg.id,
-            event_id=event.id,
+            event_id=key,
             target_id=target.id,
             action=action,  # type: ignore[arg-type]
             status="pending",
@@ -1140,7 +1174,7 @@ async def _publish_event_to_target(
         entry = PublishLogEntry(
             id=log_id,
             tenant_id=tenant_cfg.id,
-            event_id=event.id,
+            event_id=key,
             target_id=target.id,
             action=action,  # type: ignore[arg-type]
             status="success",
@@ -1169,7 +1203,7 @@ async def _publish_event_to_target(
                 PublishLogEntry(
                     id=log_id,
                     tenant_id=tenant_cfg.id,
-                    event_id=event.id,
+                    event_id=key,
                     target_id=target.id,
                     action=action,  # type: ignore[arg-type]
                     status="failed",
@@ -1186,7 +1220,7 @@ async def _publish_event_to_target(
         entry = PublishLogEntry(
             id=log_id,
             tenant_id=tenant_cfg.id,
-            event_id=event.id,
+            event_id=key,
             target_id=target.id,
             action=action,  # type: ignore[arg-type]
             status="failed",
@@ -1582,13 +1616,20 @@ async def _handle_publish_event_to_targets(
     if not event_id or not target_ids:
         return _err_result("Parameters 'event_id' and 'target_ids' are required.")
 
+    # Omitted source = the default collection (not a search across collections), so a raw id is never
+    # taken from a collection the caller did not name. 'all' stays available for explicit cross-collection lookup.
+    source_param = (args.get("source") or "").strip()
+    if not source_param:
+        default = default_source(tenant_cfg)
+        source_param = default.id if default is not None else ""
     ev, found_src_id, err = await _find_event_across_sources(
-        tenant_cfg, get_events_fn, event_id, args.get("source")
+        tenant_cfg, get_events_fn, event_id, source_param
     )
     if err is not None:
         return err
     if ev is None:
         return _err_result(f"Event '{event_id}' not found in tenant '{tenant_cfg.id}'.")
+    src_cfg = next((s for s in configured_sources(tenant_cfg) if s.id == found_src_id), None)
 
     mode_override = args.get("mode_override")
     if mode_override not in (None, "draft", "published"):
@@ -1610,6 +1651,7 @@ async def _handle_publish_event_to_targets(
                 mode_override=mode_override,
                 dry_run=dry_run,
                 auth_ctx=auth_ctx,
+                source=src_cfg,
             )
         )
 

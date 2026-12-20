@@ -328,6 +328,23 @@ class DatabaseManager:
             ADD COLUMN IF NOT EXISTS maps_config JSONB NOT NULL DEFAULT '{}';
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]';
+        -- Event keys of non-default collections are '<source>|<event id>' and can exceed 64 characters.
+        DO $$
+        DECLARE c RECORD;
+        BEGIN
+            FOR c IN
+                SELECT * FROM (VALUES
+                    ('sieve_event_overrides', 'event_id'),
+                    ('sieve_publish_logs', 'event_id'),
+                    ('sieve_media_assets', 'event_id')
+                ) AS t(tbl, col)
+            LOOP
+                IF (SELECT data_type = 'character varying' FROM information_schema.columns
+                    WHERE table_name = c.tbl AND column_name = c.col) THEN
+                    EXECUTE format('ALTER TABLE %I ALTER COLUMN %I TYPE TEXT', c.tbl, c.col);
+                END IF;
+            END LOOP;
+        END $$;
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS auth_mode VARCHAR(16) NOT NULL DEFAULT 'none';
         ALTER TABLE katrina_tenants
