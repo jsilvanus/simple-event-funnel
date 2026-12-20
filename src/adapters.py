@@ -173,6 +173,15 @@ class KirkonTapahtumatAdapter(EventSourceAdapter):
         org_id = self.source_config.get("org_id")
         if org_id is not None and str(org_id).strip():
             params["parish"] = str(org_id).strip()
+        # Upstream returns every future event when end_date is omitted; bound it (default 90 days).
+        try:
+            window = int(self.source_config.get("window_days", 90))
+        except (TypeError, ValueError):
+            window = 90
+        if window > 0:
+            today = datetime.now().date()
+            params["start_date"] = today.isoformat()
+            params["end_date"] = (today + timedelta(days=window)).isoformat()
         extra = self.source_config.get("params")
         if isinstance(extra, dict):
             for k, v in extra.items():
