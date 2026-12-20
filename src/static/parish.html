@@ -213,6 +213,7 @@
     <!-- Main App -->
     <div id="appShell" class="hidden">
       <section class="card">
+        <div id="collectionTabs" class="tabs hidden" role="tablist" aria-label="Event collections"></div>
         <div class="filters">
           <div>
             <label for="filterQ">Search</label>
@@ -504,6 +505,8 @@
       hasNext: false,
       currentEventDetail: null,
       activeTargetId: null,
+      sources: [],
+      sourceId: null,
     };
 
     function showNotice(msg, isErr = false) {
@@ -668,6 +671,49 @@
       document.getElementById('syncBtn').classList.toggle('hidden', !state.perms.has('write'));
       document.getElementById('settingsBtn').classList.toggle('hidden', !state.perms.has('config'));
       document.getElementById('targetsBtn').classList.toggle('hidden', !state.perms.has('config'));
+      state.sourceId = sessionStorage.getItem(sourceStorageKey()) || null;
+      await loadEvents();
+    }
+
+    // One collection (event source) is shown at a time. Collections are never merged, so every call that
+    // concerns a single event passes the active collection via ?source=. Single-source tenants send nothing.
+    function sourceStorageKey() { return `sieve_parish_source:${tenantId}`; }
+    function enabledSources() { return (state.sources || []).filter(s => s.enabled); }
+    function isMultiSource() { return enabledSources().length > 1; }
+    function withSource(url) {
+      if (!isMultiSource() || !state.sourceId) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'source=' + encodeURIComponent(state.sourceId);
+    }
+
+    function renderCollectionTabs() {
+      const strip = document.getElementById('collectionTabs');
+      if (!isMultiSource()) {
+        strip.classList.add('hidden');
+        strip.innerHTML = '';
+        return;
+      }
+      strip.classList.remove('hidden');
+      strip.innerHTML = enabledSources().map(src => `
+        <button type="button" role="tab" class="tab-btn ${src.id === state.sourceId ? 'active' : ''}" aria-selected="${src.id === state.sourceId}" onclick="selectCollection('${escapeHtml(src.id)}')">
+          ${escapeHtml(src.label)} <span class="badge ${src.live ? 'ok' : 'warn'}">${src.live ? 'live' : 'not live'}</span>${src.default ? ' <span class="muted">(default)</span>' : ''}
+        </button>`).join('');
+    }
+
+    function updateSourceBadge() {
+      const badge = document.getElementById('sourceBadge');
+      if (isMultiSource()) {
+        const active = state.sources.find(s => s.id === state.sourceId);
+        badge.textContent = `Source: ${active ? active.label : (state.sourceId || '')}`;
+      } else if (state.context) {
+        badge.textContent = `Source: ${state.context.tenant.source_type}`;
+      }
+    }
+
+    async function selectCollection(sourceId) {
+      if (sourceId === state.sourceId) return;
+      state.sourceId = sourceId;
+      sessionStorage.setItem(sourceStorageKey(), sourceId);
+      state.page = 1;
       await loadEvents();
     }
 
@@ -680,10 +726,28 @@
       if (q) qs.set('q', q);
       if (startDate) qs.set('start_date', startDate);
       if (endDate) qs.set('end_date', endDate);
-      const data = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events?${qs.toString()}`);
+      if (state.sourceId) qs.set('source', state.sourceId);
+      let data;
+      try {
+        data = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events?${qs.toString()}`);
+      } catch (e) {
+        if (!state.sourceId) throw e;
+        // A remembered collection that is gone or disabled: fall back to the default collection.
+        state.sourceId = null;
+        sessionStorage.removeItem(sourceStorageKey());
+        qs.delete('source');
+        data = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events?${qs.toString()}`);
+      }
       state.events = data.items || [];
       state.total = data.total || 0;
       state.hasNext = !!data.has_next;
+      state.sources = data.sources || [];
+      if (!state.sourceId && data.source) {
+        state.sourceId = data.source;
+        if (isMultiSource()) sessionStorage.setItem(sourceStorageKey(), data.source);
+      }
+      renderCollectionTabs();
+      updateSourceBadge();
       renderEventsTable();
     }
 
@@ -718,7 +782,7 @@
     }
 
     async function openEventModal(eventId) {
-      const detail = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(eventId)}`);
+      const detail = await apiFetch(withSource(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(eventId)}`));
       state.currentEventDetail = detail;
       const ev = detail.event;
       document.getElementById('evDialogTitle').textContent = ev.title;
@@ -929,7 +993,7 @@
           target_collections: document.getElementById('ovCols').value.split(',').map(s => s.trim()).filter(Boolean),
         };
         try {
-          const saved = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/overrides/${encodeURIComponent(tgt.id)}`, {
+          const saved = await apiFetch(withSource(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/overrides/${encodeURIComponent(tgt.id)}`), {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
@@ -942,7 +1006,7 @@
 
       document.getElementById('resetOverrideBtn').onclick = async () => {
         try {
-          await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/overrides/${encodeURIComponent(tgt.id)}`, { method: 'DELETE' });
+          await apiFetch(withSource(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/overrides/${encodeURIComponent(tgt.id)}`), { method: 'DELETE' });
           delete state.currentEventDetail.overrides[tgt.id];
           renderTargetEditor(tgt);
           showNotice(`Reset override for ${tgt.name}.`);
@@ -952,7 +1016,7 @@
 
       document.getElementById('previewPayloadBtn').onclick = async () => {
         try {
-          const prev = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/preview/${encodeURIComponent(tgt.id)}`, { method: 'POST' });
+          const prev = await apiFetch(withSource(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(ev.id)}/preview/${encodeURIComponent(tgt.id)}`), { method: 'POST' });
           const box = document.getElementById('payloadPreviewBox');
           box.textContent = JSON.stringify(prev.payload, null, 2);
           box.classList.remove('hidden');
@@ -1046,7 +1110,7 @@
       const targetIds = Array.from(document.querySelectorAll('.pub-target-check:checked')).map(el => el.value);
       if (!targetIds.length) return showNotice('Select at least one target.', true);
       try {
-        const res = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(evId)}/publish`, {
+        const res = await apiFetch(withSource(`/api/v1/parish/${encodeURIComponent(tenantId)}/events/${encodeURIComponent(evId)}/publish`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ target_ids: targetIds, mode_override: modeOverride }),
@@ -1168,7 +1232,7 @@
 
     document.getElementById('logsBtn').onclick = async () => {
       try {
-        const logs = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/publish-logs?limit=100`);
+        const logs = await apiFetch(withSource(`/api/v1/parish/${encodeURIComponent(tenantId)}/publish-logs?limit=100`));
         document.getElementById('logsTbody').innerHTML = logs.length
           ? logs.map(l => `<tr>
               <td>${escapeHtml((l.created_at || '').slice(0, 19).replace('T', ' '))}</td>
