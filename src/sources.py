@@ -11,7 +11,7 @@ typical horizon to `SOURCE_TYPE_META` below. Nothing else needs to change.
 Mostly pure functions. `resolve_source` raises HTTPException(404) for unknown or disabled collections.
 """
 
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 from fastapi import HTTPException
 
@@ -190,6 +190,15 @@ def raw_event_id(tenant: TenantConfig, source: SourceConfig, key: str) -> str:
         return key
     prefix = f"{source.id}{EVENT_KEY_SEPARATOR}"
     return key[len(prefix):] if key.startswith(prefix) else key
+
+
+def log_key_filters(tenant: TenantConfig, source: SourceConfig) -> Tuple[Optional[str], List[str]]:
+    """SQL-side form of key_belongs_to_source: (prefix to keep, prefixes to drop) for list_publish_logs.
+    Applied before the row cap, so one collection's logs are never cut off by another collection's."""
+    if not is_default_source(tenant, source):
+        return f"{source.id}{EVENT_KEY_SEPARATOR}", []
+    others = [f"{s.id}{EVENT_KEY_SEPARATOR}" for s in configured_sources(tenant) if s.id != source.id]
+    return None, others
 
 
 def key_belongs_to_source(tenant: TenantConfig, source: SourceConfig, key: str) -> bool:

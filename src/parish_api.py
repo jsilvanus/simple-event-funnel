@@ -53,7 +53,7 @@ from .sources import (
     effective_sources,
     event_key,
     find_event,
-    key_belongs_to_source,
+    log_key_filters,
     raw_event_id,
     resolve_source,
     source_type_label,
@@ -595,7 +595,10 @@ async def parish_list_events(
     events = await _load_events_for_tenant(tenant, src)
     targets = await db_manager.list_targets(tenant.id)
     overrides = await db_manager.list_overrides_for_tenant(tenant.id)
-    logs = await db_manager.list_publish_logs(tenant.id, limit=500)
+    log_prefix, log_excludes = log_key_filters(tenant, src)
+    logs = await db_manager.list_publish_logs(
+        tenant.id, limit=500, event_key_prefix=log_prefix, exclude_event_key_prefixes=log_excludes
+    )
 
     ov_map = {(ov.event_id, ov.target_id): ov for ov in overrides}
     latest_log_map: Dict[tuple, PublishLogEntry] = {}
@@ -1370,6 +1373,13 @@ async def parish_list_publish_logs(
             limit=limit,
         )
     else:
-        logs = await db_manager.list_publish_logs(tenant.id, target_id=target_id, status=status, limit=500)
-        logs = [lg for lg in logs if key_belongs_to_source(tenant, src, lg.event_id)][:limit]
+        log_prefix, log_excludes = log_key_filters(tenant, src)
+        logs = await db_manager.list_publish_logs(
+            tenant.id,
+            target_id=target_id,
+            status=status,
+            limit=limit,
+            event_key_prefix=log_prefix,
+            exclude_event_key_prefixes=log_excludes,
+        )
     return [lg.model_copy(update={"event_id": raw_event_id(tenant, src, lg.event_id)}) for lg in logs]

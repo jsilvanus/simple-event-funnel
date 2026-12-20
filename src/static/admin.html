@@ -624,6 +624,8 @@
           <select id="f-source-type" name="source_type">
             <option value="katrina">katrina (Katrina Kirkko-ERP www-module)</option>
             <option value="kirkon-tapahtumat">kirkon-tapahtumat (Kirkon tapahtumat API)</option>
+            <option value="linked-events">linked-events (Linked Events API)</option>
+            <option value="menoinfo">menoinfo (Menoinfo)</option>
           </select>
         </div>
 
@@ -1017,6 +1019,13 @@
       const basePath = rawPath.endsWith("/admin") ? rawPath.slice(0, -"/admin".length) : "";
       const apiBase = `${basePath}/api/v1/admin`;
 
+      // Shown under the type dropdown. Text only (textContent), never HTML.
+      const SOURCE_TYPE_HINTS = {
+        "linked-events": "Linked Events: set the base URL here. Each user saves their own API key in the parish publishing UI; it is not stored with the collection.",
+        menoinfo: "Menoinfo: each user saves their own login in the parish publishing UI; nothing is stored with the collection.",
+        sieve: "Sieve (own events): events are created and edited inside Sieve. Nothing to configure here.",
+      };
+
       const TOKEN_KEY = "sieve_admin_token";
       const OIDC_TOKEN_KEY = "sieve_admin_oidc_token";
       const PKCE_VERIFIER_KEY = "sieve_pkce_verifier";
@@ -1381,10 +1390,10 @@
       }
 
       function syncSourceTypeVisibility() {
-        const isKatrina = fSourceType.value === "katrina";
-        katrinaOnlyFields.hidden = !isKatrina;
-        ktOnlyFields.hidden = isKatrina;
-        buildUrlBtn.hidden = !isKatrina;
+        const type = fSourceType.value;
+        katrinaOnlyFields.hidden = type !== "katrina";
+        ktOnlyFields.hidden = type !== "kirkon-tapahtumat";
+        buildUrlBtn.hidden = type !== "katrina";
       }
 
       fSourceType.addEventListener("change", syncSourceTypeVisibility);
@@ -1433,7 +1442,13 @@
         const cfg = src.source_config || {};
         const row = createEl("div", { className: "source-row" });
 
-        const typeSel = selectOf([["katrina", "katrina"], ["kirkon-tapahtumat", "kirkon-tapahtumat"]], src.type || "katrina");
+        const typeSel = selectOf([
+          ["katrina", "katrina"],
+          ["kirkon-tapahtumat", "kirkon-tapahtumat"],
+          ["linked-events", "linked-events"],
+          ["menoinfo", "menoinfo"],
+          ["sieve", "sieve (own events)"],
+        ], src.type || "katrina");
         const idIn = textOf(src.id || "", { pattern: "^[a-z0-9][a-z0-9_-]{0,30}$", maxlength: "31", placeholder: "katrina or kt", "aria-label": "Source id" });
         const enabledBox = createEl("input", { type: "checkbox" });
         enabledBox.checked = src.enabled !== false;
@@ -1488,9 +1503,17 @@
         const extra = { ...cfg };
         for (const k of ["bearer_token", "has_bearer_token", "org_id", "params"]) delete extra[k];
 
+        // Type-specific fields. Secrets of linked-events and menoinfo are per user, never per source, so
+        // no credential input is shown for them; the server rejects shared ones.
+        const typeHint = createEl("p", { className: "hint source-type-hint" });
         const applyType = () => {
-          katrina.hidden = typeSel.value !== "katrina";
-          kt.hidden = typeSel.value === "katrina";
+          const type = typeSel.value;
+          katrina.hidden = type !== "katrina";
+          kt.hidden = type !== "kirkon-tapahtumat";
+          common.hidden = type === "sieve";
+          const hint = SOURCE_TYPE_HINTS[type] || "";
+          typeHint.textContent = hint;
+          typeHint.hidden = !hint;
         };
         typeSel.addEventListener("change", applyType);
         applyType();
@@ -1515,6 +1538,11 @@
             out.groups_endpoint = groupsIn.value.trim() || "paaryhmat.php";
             out.tunnus = tunnusIn.value;
             out.source_config = { ...extra };
+          } else if (typeSel.value !== "kirkon-tapahtumat") {
+            // linked-events, menoinfo, sieve: no Katrina or kt fields; sieve has no base URL either.
+            if (typeSel.value === "sieve") out.base_url = "";
+            out.tunnus = "";
+            out.source_config = { ...extra };
           } else {
             let params = {};
             const rawParams = paramsIn.value.trim();
@@ -1538,7 +1566,7 @@
           return out;
         };
 
-        row.append(head, katrina, kt, common);
+        row.append(head, typeHint, katrina, kt, common);
         return row;
       }
 

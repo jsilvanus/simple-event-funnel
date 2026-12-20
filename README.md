@@ -62,6 +62,21 @@ Palvelu tarjoaa:
 - **Sieve-omat tapahtumat** (`type: sieve`, nimi "Sieve (own events)"): seurakunta voi luoda tapahtumia suoraan Sieveen, eikä vain julkaista Katrinasta tai Kirkon tapahtumista. Lisää vuokralaiselle `sources`-listaan käytössä oleva lähde `type: sieve`. Tapahtumat tallennetaan tauluun `sieve_native_events` (pehmeä poisto), ja kokoelma on erillinen muista. Kirjoitukset tehdään samoilla REST-reiteillä kuin yllä (`POST`/`PUT`/`DELETE`) ja MCP-työkaluilla `create_sieve_event`, `update_sieve_event` ja `delete_sieve_event`, joilla on samat kirjoitusoikeudet kuin muilla kirjoitustyökaluilla. Katrina- ja Kirkon tapahtumat -kokoelmiin ei voi kirjoittaa (400). Parish-käyttöliittymässä "New event" -painike näkyy vain, kun aktiivinen kokoelma on Sieve-tyyppinen. Ajat ilman aikavyöhykettä tulkitaan Helsingin ajaksi, ja kenttien pituusrajat ovat samat REST- ja MCP-rajapinnassa. Katso `docs/event-linker-api-contract.yaml`.
 - Admin-UI:n "Event sources" -osiossa lähteitä lisätään ja poistetaan. Salaisuudet näytetään maskattuina, ja tyhjä salaisuuskenttä päivityksessä säilyttää saman id:n tallennetun arvon.
 
+## 🏛️ Seurakunnan julkaisunäkymä (`/parish/{tenant}`)
+
+Seurakunnan henkilökunta selaa ja julkaisee tapahtumia selaimessa osoitteessa `/parish/<seurakunnan-tunnus>`.
+
+- **Kirjautuminen:** Jos seurakunnalla on Tunnus OIDC käytössä, näkymässä on "Sign in with Tunnus OIDC" -painike. Muuten kirjaudutaan seurakunnan tunnuksilla (`Parish Staff Sign-In`). Oikeudet tulevat Tunnus-ryhmistä `parish/<seurakunta>/...`.
+- **Tapahtumat:** Lista näyttää valitun tapahtumakokoelman (`source`) tapahtumat. Hakua ja suodatusta voi käyttää, ja jokaisen tapahtuman tila näkyy kohteittain.
+- **Kokoelmat:** Kokoelmat hallitaan "Event Sources" -osiossa. Kukin kokoelma säilyttää omat ohituksensa, julkaisutilansa ja lokinsa.
+- **Julkaisukohteet:** "Configured Publishing Targets" -osiossa määritetään kohteet. Tapahtumalle valitaan kohteet, esikatsellaan lähetettävä sisältö (preview) ja julkaistaan tai luonnostellaan. Testiajo (dry run) rakentaa sisällön lähettämättä mitään.
+- **Ohitukset:** Tapahtuman tietonäkymässä voi muuttaa otsikkoa, kuvausta, paikkaa, kategorioita ja kuvaa kohdekohtaisesti. Alkuperäistä tapahtumaa ei muokata, paitsi Sieve-omia tapahtumia.
+- **Uusi tapahtuma:** Sieve-tyyppisessä kokoelmassa voi luoda, muokata ja poistaa tapahtumia suoraan Sieveen. Muissa kokoelmissa tapahtumia ei voi luoda.
+- **Julkaisuloki:** "Publish Audit Log" näyttää kaikki julkaisuyritykset, uusin ensin, ja niiden tilan.
+- **Tunnukset:** Menoinfo- ja Linked Events -tunnukset tallennetaan kunkin käyttäjän omana asetuksena, ei kokoelman asetuksiin.
+
+Rajapinnan kaikki reitit ovat kuvattu tiedostossa `docs/event-linker-api-contract.yaml` (tagi "Parish publishing").
+
 ## 🛠️ Paikallinen kehitys ja testaus
 
 ### Vaatimukset:

@@ -38,6 +38,8 @@ tags:
     description: Vuokralaisen tapahtumalähteet (kokoelmat) ja niiden tila
   - name: Sync
     description: Välimuistin synkronointi lähteittäin
+  - name: Parish publishing
+    description: Seurakunnan tapahtumat, kohdeohitukset, julkaisu, lokit ja kuvat (parish-UI ja MCP-kirjoitustyökalut)
 
 paths:
   /api/v1/events:
@@ -156,6 +158,78 @@ paths:
           $ref: '#/components/responses/KatrinaGatewayError'
 
   /api/v1/parish/{tenant_id}/events:
+    get:
+      tags:
+        - Parish publishing
+      summary: Listaa seurakunnan tapahtumat valitusta kokoelmasta, mukana julkaisutila kohteittain
+      description: |
+        Palauttaa yhden kokoelman (`source`) tapahtumat sivutettuna. Jokaisella rivillä on tapahtuma ja
+        sen tila kohteittain (`targets`): sisällytys, julkaisutila, onko ohitus ja viimeisin julkaisu.
+        `sources` listaa kaikki seurakunnan kokoelmat (tunnus, tyyppi, nimi, oletus, käytössä, tila).
+        Julkaisulokit luetaan ennen sivutusta, joten kokoelman rajaus ei katkaise toisen kokoelman lokeja.
+      operationId: parishListEvents
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          schema:
+            type: string
+          description: Vapaateksti (otsikko, kuvaus, paikka)
+        - name: category
+          in: query
+          schema:
+            type: string
+        - name: venue
+          in: query
+          schema:
+            type: string
+        - name: start_date
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: end_date
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: target_status
+          in: query
+          schema:
+            type: string
+            enum: [all, unpublished, draft, published, failed]
+            default: all
+        - $ref: '#/components/parameters/SourceQuery'
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 25
+      responses:
+        '200':
+          description: Sivu tapahtumia
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParishEventList'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
     post:
       tags:
         - Parish publishing
@@ -193,6 +267,34 @@ paths:
           description: Puuttuva tai liian pitkä kenttä
 
   /api/v1/parish/{tenant_id}/events/{event_id}:
+    get:
+      tags:
+        - Parish publishing
+      summary: Tapahtuman tiedot, kohdekohtaiset ohitukset ja viimeisimmät julkaisulokit
+      operationId: parishGetEventDetail
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Tapahtuma (`event`, sis. `source`), ohitukset kohteittain (`overrides`) ja lokit (`logs`, enintään 50)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParishEventDetail'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
     put:
       tags:
         - Parish publishing
@@ -265,6 +367,348 @@ paths:
                     type: string
         '400':
           $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/parish/{tenant_id}/events/{event_id}/overrides/{target_id}:
+    parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: event_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: target_id
+        in: path
+        required: true
+        schema:
+          type: string
+    put:
+      tags:
+        - Parish publishing
+      summary: Tallenna tapahtuman ohitus yhdelle julkaisukohteelle
+      description: |
+        Kohdekohtaiset muutokset (sisällytys, julkaisutila, otsikko- ja kuvausohitukset, kategoriat, kuva, lisäkentät).
+        Kirjoittaa vain kohteen ohituksen; alkuperäistä tapahtumaa ei muuteta. Vaatii kirjoitusoikeuden.
+      operationId: parishSaveOverride
+      parameters:
+        - $ref: '#/components/parameters/SourceQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventTargetOverrideRequest'
+      responses:
+        '200':
+          description: Tallennettu ohitus
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventTargetOverride'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+    delete:
+      tags:
+        - Parish publishing
+      summary: Poista tapahtuman ohitus kohteelta (palaa kohteen oletuksiin)
+      operationId: parishDeleteOverride
+      parameters:
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Tulos (`deleted` kertoo, oliko ohitus olemassa)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  deleted:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /api/v1/parish/{tenant_id}/events/{event_id}/preview/{target_id}:
+    post:
+      tags:
+        - Parish publishing
+      summary: Näytä kohteelle lähetettävä payload lähettämättä mitään
+      description: Rakentaa kohteen payloadin tapahtumasta ja ohituksesta. Ei kirjoita mihinkään kohteeseen.
+      operationId: parishPreviewPayload
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: target_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [draft, published]
+          description: Valinnainen julkaisutilan ohitus
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Payload ja tieto siitä, onko kohde pakotettu luonnostilaan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  target_id:
+                    type: string
+                  target_type:
+                    type: string
+                  publish_state:
+                    type: string
+                    enum: [draft, published]
+                  source:
+                    type: string
+                  enforce_draft_only:
+                    type: boolean
+                  payload:
+                    type: object
+                    additionalProperties: true
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/parish/{tenant_id}/events/{event_id}/publish:
+    post:
+      tags:
+        - Parish publishing
+      summary: Julkaise tai luonnostele tapahtuma yhteen tai useampaan kohteeseen
+      description: |
+        Kohteet käsitellään yksitellen; yhden kohteen virhe ei estä muita. Ohitetut (`included: false`) ja
+        pois käytöstä olevat kohteet raportoidaan tuloksissa virheinä tai ohituksina. `dry_run: true` rakentaa
+        payloadit mutta ei lähetä. Jokainen yritys kirjataan julkaisulokiin.
+      operationId: parishPublishEvent
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: event_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishRequest'
+      responses:
+        '200':
+          description: Tulos kohteittain
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event_id:
+                    type: string
+                  source:
+                    type: string
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [target_id, ok]
+                      properties:
+                        target_id:
+                          type: string
+                        ok:
+                          type: boolean
+                        skipped:
+                          type: boolean
+                        dry_run:
+                          type: boolean
+                        error:
+                          type: string
+                          nullable: true
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/parish/{tenant_id}/publish-logs:
+    get:
+      tags:
+        - Parish publishing
+      summary: Julkaisuloki (uusimmat ensin), suodatettu kokoelman mukaan
+      operationId: parishListPublishLogs
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: event_id
+          in: query
+          schema:
+            type: string
+        - name: target_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, success, failed]
+        - $ref: '#/components/parameters/SourceQuery'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        '200':
+          description: Lokirivit, uusin ensin
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PublishLogEntry'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/parish/{tenant_id}/sync:
+    post:
+      tags:
+        - Parish publishing
+        - Sync
+      summary: Hae tapahtumat lähteistä välimuistiin
+      description: Ilman `source`-parametria synkronoidaan kaikki käytössä olevat kokoelmat.
+      operationId: parishSyncEvents
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/SourceQuery'
+      responses:
+        '200':
+          description: Synkronoinnin tulos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: success
+                  events_count:
+                    type: integer
+                  synced_at:
+                    type: string
+                    format: date-time
+                  backend:
+                    type: string
+                    enum: [postgresql, in-memory]
+                  tenant_id:
+                    type: string
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /api/v1/parish/{tenant_id}/media:
+    post:
+      tags:
+        - Parish publishing
+      summary: Lataa kuva (kohteen kuvaksi tai tapahtuman kuvaksi)
+      description: |
+        Multipart-lataus. Kuva käsitellään ja tallennetaan; palautettu `id` annetaan kohteen ohituksen
+        `image_asset_id`-kentässä. `event_id` ja `source` ovat valinnaisia; `event_id` sitoo kuvan tapahtumaan.
+      operationId: parishUploadMedia
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                event_id:
+                  type: string
+                  description: Tapahtuma, johon kuva sidotaan (valinnainen)
+                source:
+                  type: string
+                  pattern: '^[a-z0-9][a-z0-9_-]{0,30}$'
+                  description: Kokoelma, johon `event_id` kuuluu (valinnainen)
+      responses:
+        '201':
+          description: Tallennettu kuva
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaAsset'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /api/v1/media/{asset_id}:
+    get:
+      tags:
+        - Parish publishing
+      summary: Kuvan sisältö
+      description: Julkinen luku kuvan tunnuksella. Vastaa kuvan MIME-tyypillä.
+      operationId: getMediaAssetBytes
+      security: []
+      parameters:
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Kuvan tavut
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
         '404':
           $ref: '#/components/responses/NotFoundError'
 
@@ -718,6 +1162,270 @@ components:
             message: "Katrina ERP -rajapintaan ei saatu yhteyttä. Palautetaan edellinen välimuistitilanne."
 
   schemas:
+    CollectionView:
+      type: object
+      description: Seurakunnan tapahtumakokoelma parish-UI:lle (`sources` listassa)
+      required: [id, type, label, default, enabled, live]
+      properties:
+        id:
+          type: string
+          example: "kt"
+        type:
+          type: string
+          example: "kirkon-tapahtumat"
+        label:
+          type: string
+          example: "Kirkon tapahtumat"
+        default:
+          type: boolean
+          description: True vain oletuskokoelmalle (ensimmäinen käytössä oleva)
+        enabled:
+          type: boolean
+        live:
+          type: boolean
+          description: Käytössä, konfiguroitu eikä viimeisin synkronointi ole virheellinen
+    ParishEventList:
+      type: object
+      required: [total, page, limit, has_next, source, sources, items]
+      properties:
+        total:
+          type: integer
+          description: Suodatettujen tapahtumien määrä ennen sivutusta
+        page:
+          type: integer
+        limit:
+          type: integer
+        has_next:
+          type: boolean
+        source:
+          type: string
+          description: Käytetty kokoelma
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/CollectionView'
+        items:
+          type: array
+          items:
+            type: object
+            required: [event, targets]
+            properties:
+              event:
+                allOf:
+                  - $ref: '#/components/schemas/EventSummary'
+                  - type: object
+                    properties:
+                      source:
+                        type: string
+              targets:
+                type: object
+                description: Tila kohteittain, avaimena kohteen tunnus
+                additionalProperties:
+                  type: object
+                  properties:
+                    target_id:
+                      type: string
+                    target_name:
+                      type: string
+                    included:
+                      type: boolean
+                    publish_state:
+                      type: string
+                      enum: [draft, published]
+                    has_override:
+                      type: boolean
+                    last_status:
+                      type: string
+                      nullable: true
+                      enum: [pending, success, failed, null]
+                    last_action:
+                      type: string
+                      nullable: true
+                      enum: [publish, draft, update, unpublish, null]
+                    external_event_id:
+                      type: string
+                      nullable: true
+                    external_url:
+                      type: string
+                      nullable: true
+                    last_published_at:
+                      type: string
+                      nullable: true
+    ParishEventDetail:
+      type: object
+      required: [event, source, overrides, logs]
+      properties:
+        event:
+          allOf:
+            - $ref: '#/components/schemas/EventDetail'
+            - type: object
+              properties:
+                source:
+                  type: string
+        source:
+          type: string
+        overrides:
+          type: object
+          description: Ohitukset kohteittain (avain on kohteen tunnus)
+          additionalProperties:
+            $ref: '#/components/schemas/EventTargetOverride'
+        logs:
+          type: array
+          description: Enintään 50 viimeisintä julkaisulokia
+          items:
+            $ref: '#/components/schemas/PublishLogEntry'
+    EventTargetOverrideRequest:
+      type: object
+      properties:
+        included:
+          type: boolean
+          default: true
+        publish_state:
+          type: string
+          enum: [draft, published]
+          default: draft
+        title_override:
+          type: string
+          nullable: true
+        description_override:
+          type: string
+          nullable: true
+        short_description_override:
+          type: string
+          nullable: true
+        venue_override:
+          type: string
+          nullable: true
+        link_url_override:
+          type: string
+          nullable: true
+        image_url:
+          type: string
+          nullable: true
+        image_asset_id:
+          type: string
+          nullable: true
+          description: "`id` palautetusta `POST /api/v1/parish/{tenant_id}/media` -vastauksesta"
+        image_alt:
+          type: string
+          nullable: true
+        target_categories:
+          type: array
+          items:
+            type: string
+        target_collections:
+          type: array
+          items:
+            type: string
+        extra_fields:
+          type: object
+          additionalProperties: true
+    EventTargetOverride:
+      allOf:
+        - $ref: '#/components/schemas/EventTargetOverrideRequest'
+        - type: object
+          required: [tenant_id, event_id, target_id]
+          properties:
+            tenant_id:
+              type: string
+            event_id:
+              type: string
+            target_id:
+              type: string
+            updated_by:
+              type: string
+              nullable: true
+    PublishRequest:
+      type: object
+      required: [target_ids]
+      properties:
+        target_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        mode_override:
+          type: string
+          enum: [draft, published]
+          nullable: true
+        dry_run:
+          type: boolean
+          default: false
+    PublishLogEntry:
+      type: object
+      required: [id, tenant_id, event_id, target_id, action, status, created_at]
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        event_id:
+          type: string
+        target_id:
+          type: string
+        action:
+          type: string
+          enum: [publish, draft, update, unpublish]
+        status:
+          type: string
+          enum: [pending, success, failed]
+        external_event_id:
+          type: string
+          nullable: true
+        external_url:
+          type: string
+          nullable: true
+        response_status:
+          type: integer
+          nullable: true
+        error_message:
+          type: string
+          nullable: true
+        payload_snapshot:
+          type: object
+          nullable: true
+          additionalProperties: true
+        triggered_by:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+    MediaAsset:
+      type: object
+      required: [id, tenant_id, filename, content_type, size_bytes, storage_backend, storage_key, public_url, created_at]
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+        event_id:
+          type: string
+          nullable: true
+          description: Tallennettu tapahtuma-avain (`<source>|<id>` tai tenant-tason avain), ei raakaa tunnusta
+        filename:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+        storage_backend:
+          type: string
+          enum: [s3, local, memory]
+        storage_key:
+          type: string
+        public_url:
+          type: string
+        created_by:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
     NativeEventCreate:
       type: object
       required:
@@ -1325,3 +2033,34 @@ components:
         details:
           type: object
           nullable: true
+
+# MCP write tools (per-tenant endpoint /<tenant>/mcp). Read tools (list_events, get_event, list_categories,
+# list_venues, list_map_views, get_map_svg, list_publish_targets, list_publish_logs, list_tenants,
+# get_sync_status, get_tenant_health, ...) are not listed here: they only read.
+# Writing needs a write-capable permission (`parish/<tenant>/sieve-write` or events:write scope).
+# Sieve-native tools touch only the tenant's `sieve` collection; the others write to external targets.
+x-mcp-write-tools:
+  - name: create_sieve_event
+    writes: Sieve (sieve-tyyppinen oma kokoelma)
+    description: Luo tapahtuma Sieveen itseensä. Ajat ilman aikavyöhykettä ovat Helsingin aikaa.
+    required: [title, start_time]
+  - name: update_sieve_event
+    writes: Sieve (sieve-tyyppinen oma kokoelma)
+    description: Muokkaa Sieve-tapahtumaa. Puuttuvat kentät säilyvät; null tyhjentää valinnaisen kentän.
+    required: [event_id]
+  - name: delete_sieve_event
+    writes: Sieve (sieve-tyyppinen oma kokoelma)
+    description: Pehmeä poisto; tapahtuma poistuu kokoelmasta, julkaisuhistoria säilyy.
+    required: [event_id]
+  - name: publish_event_to_targets
+    writes: Julkaisukohteet (ulkoiset)
+    description: Julkaisee tai luonnostelee olemassa olevan tapahtuman kohteisiin ja kirjaa tulokset lokiin. dry_run rakentaa payloadit ilman lähetystä.
+    required: [event_id, target_ids]
+  - name: create_menoinfo_event
+    writes: Menoinfo/Townbase-kohde tai -lähde (ulkoinen)
+    description: Luo tai luonnostelee tapahtuman Menoinfo/Townbase-kohteeseen. enforce_draft_only pakottaa luonnoksen.
+    required: [title, start_time]
+  - name: create_linked_event
+    writes: Linked Events -kohde tai -lähde (ulkoinen)
+    description: Luo tai luonnostelee tapahtuman Linked Events -kohteeseen. enforce_draft_only pakottaa luonnoksen.
+    required: [name, start_time]

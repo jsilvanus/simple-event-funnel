@@ -3,6 +3,7 @@ state and logs are keyed per collection so the same raw event id in two collecti
 
 import asyncio
 import json
+import uuid
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -10,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from src.adapters import create_adapter
 from src.database import db_manager
 from src.main import app
-from src.models import EventTargetOverride, PublishTargetConfig, SourceConfig, TenantConfig
+from src.models import EventTargetOverride, PublishLogEntry, PublishTargetConfig, SourceConfig, TenantConfig
 from src.sources import event_key, source_view, storage_key
 
 from tests.test_mcp_write import _make_tokens, _mcp_call
@@ -335,3 +336,46 @@ def test_mcp_publish_and_publish_logs_respect_source(monkeypatch):
             assert bad["isError"] is True
 
     asyncio.run(_run())
+
+
+def test_publish_log_list_filters_collection_before_the_row_cap(monkeypatch):
+    """A busy collection must not push another collection's logs out of the 500-row window: the collection
+    filter is applied before the cap (the old code capped all collections first, then filtered)."""
+    tokens = _make_tokens(monkeypatch)
+
+    async def _run():
+        tenant = _two_source_tenant(auth_mode="tunnus", mcp_enabled=True)
+        await db_manager.upsert_tenant(tenant)
+        kt = tenant.sources[1]
+        # Oldest first: the default collection's two logs, then 600 newer logs in the kt collection.
+        for raw in ("default-a", "default-b"):
+            await db_manager.add_publish_log(_log_entry("colparish", raw))
+        for i in range(600):
+            await db_manager.add_publish_log(_log_entry("colparish", event_key(tenant, kt, f"kt-{i}")))
+
+        async with _client() as client:
+            res = await _mcp_call(client, "/colparish/mcp", "list_publish_logs", {"limit": 200},
+                                  token=tokens["service_write"])
+            assert res["isError"] is False, res["content"][0]["text"]
+            logs = json.loads(res["content"][0]["text"])["logs"]
+            assert sorted(lg["event_id"] for lg in logs) == ["default-a", "default-b"]
+
+            kt_res = await _mcp_call(client, "/colparish/mcp", "list_publish_logs",
+                                     {"limit": 200, "source": "kt"}, token=tokens["service_write"])
+            kt_logs = json.loads(kt_res["content"][0]["text"])["logs"]
+            assert len(kt_logs) == 200
+            assert all(lg["event_id"].startswith("kt-") for lg in kt_logs)
+
+    asyncio.run(_run())
+
+
+def _log_entry(tenant_id: str, event_id: str):
+    return PublishLogEntry(
+        id=f"log-{uuid.uuid4().hex}",
+        tenant_id=tenant_id,
+        event_id=event_id,
+        target_id="hook",
+        action="publish",
+        status="success",
+        created_at="2026-01-01T00:00:00+00:00",
+    )
