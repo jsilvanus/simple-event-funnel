@@ -48,7 +48,7 @@ from .sources import (
     effective_sources,
     event_key,
     find_event,
-    key_belongs_to_source,
+    log_key_filters,
     legacy_source,
     raw_event_id,
     resolve_source,
@@ -1033,13 +1033,15 @@ async def _execute_tool(
                 limit=limit,
             )
         else:
+            log_prefix, log_excludes = log_key_filters(tenant_cfg, src_cfg)
             logs = await db_manager.list_publish_logs(
                 tenant_cfg.id,
                 target_id=args.get("target_id"),
                 status=args.get("status"),
-                limit=500,
+                limit=limit,
+                event_key_prefix=log_prefix,
+                exclude_event_key_prefixes=log_excludes,
             )
-            logs = [lg for lg in logs if key_belongs_to_source(tenant_cfg, src_cfg, lg.event_id)][:limit]
         return _ok_result({
             "tenant": tenant_cfg.id,
             "source": src_cfg.id,

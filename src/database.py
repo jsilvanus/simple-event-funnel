@@ -4,7 +4,7 @@ import logging
 import base64
 import hashlib
 from datetime import datetime, timezone
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List, Optional, Dict, Any, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -239,7 +239,7 @@ class DatabaseManager:
         );
 
         CREATE TABLE IF NOT EXISTS sieve_publish_targets (
-            tenant_id VARCHAR(64) NOT NULL,
+            tenant_id VARCHAR(160) NOT NULL,
             id VARCHAR(64) NOT NULL,
             name TEXT NOT NULL,
             target_type VARCHAR(64) NOT NULL,
@@ -253,7 +253,7 @@ class DatabaseManager:
         );
 
         CREATE TABLE IF NOT EXISTS sieve_event_overrides (
-            tenant_id VARCHAR(64) NOT NULL,
+            tenant_id VARCHAR(160) NOT NULL,
             event_id VARCHAR(64) NOT NULL,
             target_id VARCHAR(64) NOT NULL,
             included BOOLEAN NOT NULL DEFAULT TRUE,
@@ -276,7 +276,7 @@ class DatabaseManager:
 
         CREATE TABLE IF NOT EXISTS sieve_publish_logs (
             id VARCHAR(64) PRIMARY KEY,
-            tenant_id VARCHAR(64) NOT NULL,
+            tenant_id VARCHAR(160) NOT NULL,
             event_id VARCHAR(64) NOT NULL,
             target_id VARCHAR(64) NOT NULL,
             action VARCHAR(32) NOT NULL,
@@ -295,7 +295,7 @@ class DatabaseManager:
 
         CREATE TABLE IF NOT EXISTS sieve_media_assets (
             id VARCHAR(64) PRIMARY KEY,
-            tenant_id VARCHAR(64) NOT NULL,
+            tenant_id VARCHAR(160) NOT NULL,
             event_id VARCHAR(64),
             filename TEXT NOT NULL,
             content_type TEXT NOT NULL,
@@ -342,6 +342,22 @@ class DatabaseManager:
             ADD COLUMN IF NOT EXISTS maps_config JSONB NOT NULL DEFAULT '{}';
         ALTER TABLE katrina_tenants
             ADD COLUMN IF NOT EXISTS sources JSONB NOT NULL DEFAULT '[]';
+        -- Tenant columns may hold a collection storage key ('<tenant>/<source>'), which can exceed 64 characters.
+        DO $$
+        DECLARE c RECORD;
+        BEGIN
+            FOR c IN
+                SELECT * FROM (VALUES
+                    ('sieve_publish_targets'), ('sieve_event_overrides'),
+                    ('sieve_publish_logs'), ('sieve_media_assets')
+                ) AS t(tbl)
+            LOOP
+                IF (SELECT character_maximum_length FROM information_schema.columns
+                    WHERE table_name = c.tbl AND column_name = 'tenant_id') < 160 THEN
+                    EXECUTE format('ALTER TABLE %I ALTER COLUMN tenant_id TYPE VARCHAR(160)', c.tbl);
+                END IF;
+            END LOOP;
+        END $$;
         -- Event keys of non-default collections are '<source>|<event id>' and can exceed 64 characters.
         DO $$
         DECLARE c RECORD;
@@ -1518,7 +1534,12 @@ class DatabaseManager:
         target_id: Optional[str] = None,
         status: Optional[str] = None,
         limit: int = 100,
+        event_key_prefix: Optional[str] = None,
+        exclude_event_key_prefixes: Sequence[str] = (),
     ) -> List[PublishLogEntry]:
+        """Newest-first publish logs of one tenant. Collection filters (`event_key_prefix` = keep keys starting
+        with it, `exclude_event_key_prefixes` = drop keys starting with any of them) run in SQL before `limit`,
+        so a cap never cuts off this collection's rows behind another collection's."""
         if self.is_connected and self.pool:
             try:
                 clauses = ["tenant_id = $1"]
@@ -1532,6 +1553,12 @@ class DatabaseManager:
                 if status:
                     params.append(status)
                     clauses.append(f"status = ${len(params)}")
+                if event_key_prefix:
+                    params.append(event_key_prefix)
+                    clauses.append(f"starts_with(event_id, ${len(params)})")
+                for prefix in exclude_event_key_prefixes:
+                    params.append(prefix)
+                    clauses.append(f"NOT starts_with(event_id, ${len(params)})")
                 params.append(limit)
                 sql = f"SELECT * FROM sieve_publish_logs WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ${len(params)};"
                 async with self.pool.acquire() as conn:
@@ -1547,6 +1574,10 @@ class DatabaseManager:
             logs = [l for l in logs if l.target_id == target_id]
         if status:
             logs = [l for l in logs if l.status == status]
+        if event_key_prefix:
+            logs = [l for l in logs if l.event_id.startswith(event_key_prefix)]
+        for prefix in exclude_event_key_prefixes:
+            logs = [l for l in logs if not l.event_id.startswith(prefix)]
         return logs[:limit]
 
     async def save_media_asset(self, asset: MediaAsset) -> MediaAsset:
