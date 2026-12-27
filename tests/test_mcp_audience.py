@@ -50,9 +50,11 @@ def signer(monkeypatch):
     return mint
 
 
-def _verify(token: str, tenant_audience: Optional[str] = None) -> Dict[str, Any]:
+def _verify(token: str, tenant_audience: Optional[str] = None, tenant_id: Optional[str] = None) -> Dict[str, Any]:
     return asyncio.run(
-        verify_mcp_bearer_token(token, public_url=PUBLIC_URL, tenant_audience=tenant_audience)
+        verify_mcp_bearer_token(
+            token, public_url=PUBLIC_URL, tenant_audience=tenant_audience, tenant_id=tenant_id
+        )
     )
 
 
@@ -120,6 +122,41 @@ def test_token_for_mcp_resource_url_with_other_resource_is_accepted(signer):
         "scope": "openid email groups mcp",
     })
     assert _verify(token)["authenticated"] is True
+
+
+def test_tenant_scoped_mcp_url_is_accepted_for_that_tenant(signer):
+    token = signer({
+        "sub": "user-tenant-1",
+        "email": "user@example.fi",
+        "groups": ["staff"],
+        "aud": f"{PUBLIC_URL}/tenant-a/mcp",
+        "scope": "openid email groups mcp",
+    })
+    assert _verify(token, tenant_id="tenant-a")["authenticated"] is True
+
+
+def test_tenant_scoped_mcp_url_of_another_tenant_is_rejected(signer):
+    token = signer({
+        "sub": "user-tenant-2",
+        "email": "user@example.fi",
+        "groups": ["staff"],
+        "aud": f"{PUBLIC_URL}/tenant-b/mcp",
+        "scope": "openid email groups mcp",
+    })
+    assert _verify(token, tenant_id="tenant-a")["authenticated"] is False
+    # Also rejected on the un-scoped (platform) endpoint.
+    assert _verify(token)["authenticated"] is False
+
+
+def test_tenant_scoped_mcp_url_is_rejected_without_tenant_scope(signer):
+    token = signer({
+        "sub": "user-tenant-3",
+        "email": "user@example.fi",
+        "groups": ["staff"],
+        "aud": f"{PUBLIC_URL}/tenant-a/mcp",
+        "scope": "openid email groups mcp",
+    })
+    assert _verify(token)["authenticated"] is False
 
 
 def test_own_client_id_is_accepted(signer):

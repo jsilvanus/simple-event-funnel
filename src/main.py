@@ -1972,6 +1972,7 @@ async def _dispatch_mcp(request: Request, scoped_tenant: Optional[TenantConfig])
                 token,
                 public_url=public_url,
                 tenant_audience=scoped_tenant.tunnus_audience if scoped_tenant else None,
+                tenant_id=scoped_tenant.id if scoped_tenant else None,
             )
 
     try:
