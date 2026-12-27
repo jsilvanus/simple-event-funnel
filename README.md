@@ -84,6 +84,8 @@ Palvelu tarjoaa:
 | `POST` | `/api/v1/admin/tenants/{tenant_id}/test` | Yhteystesti vuokralaisen käytössä oleviin lähteisiin (admin) |
 | `POST` | `/mcp`, `/{tenant_id}/mcp` | Streamable HTTP MCP (JSON-RPC 2.0): alustatason (`/mcp`) tai vuokralaiskohtainen MCP |
 | `GET` | `/.well-known/oauth-protected-resource` (+ `/mcp`, `/{tenant_id}/mcp`) | RFC 9728 OAuth Protected Resource Metadata MCP-asiakkaille |
+
+MCP-työkalut eivät palauta ihmisten nimiä, sähköposteja, puhelinnumeroita tai tilitunnuksia: AI näkee viitteet (`self`, `member:XXXXXXXX`) ja peitetyn yhteystiedon. Työkalulista ja rajoitukset: [docs/mcp-personal-data.md](./docs/mcp-personal-data.md) (englanniksi).
 | `GET` | `/.well-known/tunnus-discovery` | Tunnus Service Discovery -rekisteröintimanifesti |
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja lähteiden terveystarkistus |
 

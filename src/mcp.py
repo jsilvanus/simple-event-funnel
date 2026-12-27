@@ -55,6 +55,25 @@ from .sources import (
     storage_key,
 )
 from .targets import create_target_adapter
+from .mcp_privacy import (
+    HIDDEN_REFUSAL,
+    OwnError,
+    caller_identities,
+    has_hidden_marker,
+    linked_event_view,
+    mask_deep,
+    mask_text,
+    publish_log_view,
+    scrub_payload,
+    sync_result_view,
+    sync_status_view,
+    target_config_view,
+    tool_failure_message,
+    upstream_health_view,
+    url_host_view,
+    url_path_view,
+    viewer_of,
+)
 
 logger = logging.getLogger("simple-event-funnel.mcp")
 
@@ -347,13 +366,13 @@ def _staff_read_tools() -> List[Dict[str, Any]]:
     return [
         {
             "name": "list_publish_targets",
-            "description": "List configured outbound publish targets (Menoinfo/Townbase, Linked Events, Webhook) without exposing secrets.",
+            "description": "List configured outbound publish targets (Menoinfo/Townbase, Linked Events, Webhook). Secrets, owner and organizer ids and credential values are never shown; config shows only publishing settings, webhook URLs show scheme and host only, and config_keys_hidden counts the rest.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
         {
             "name": "list_publish_logs",
-            "description": "List recent outbound publish logs for the tenant.",
+            "description": "List recent outbound publish logs for the tenant. People appear only as 'self' (the caller) or as a member:XXXXXXXX reference; the payload is not shown (has_payload says whether one exists); error text is masked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -680,16 +699,19 @@ async def handle_mcp_request(
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
-        result = await _execute_tool(
-            name=name,
-            args=args,
-            auth_ctx=auth_ctx,
-            public_url=public_url,
-            get_events_fn=get_events_fn,
-            sync_fn=sync_fn,
-            get_client_fn=get_client_fn,
-            scoped_tenant=scoped_tenant,
-        )
+        try:
+            result = await _execute_tool(
+                name=name,
+                args=args,
+                auth_ctx=auth_ctx,
+                public_url=public_url,
+                get_events_fn=get_events_fn,
+                sync_fn=sync_fn,
+                get_client_fn=get_client_fn,
+                scoped_tenant=scoped_tenant,
+            )
+        except Exception as exc:  # a tool error, never a 500 or a raw exception text
+            result = _err_result(tool_failure_message(f"Tool '{name}' failed", exc))
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     return {
@@ -729,16 +751,14 @@ def _source_as_tenant(tenant_cfg: TenantConfig, src: SourceConfig) -> TenantConf
 
 
 def _to_safe_target_view(t: PublishTargetConfig) -> Dict[str, Any]:
+    """A publish target without secrets or people: config by allowlist, credential values never shown."""
     is_personal = t.target_type in ("townbase", "menoinfo", "linked-events")
     creds = (
         {}
         if is_personal
         else {k: v for k, v in (t.credentials or {}).items() if v is not None and str(v) != ""}
     )
-    safe_config = dict(t.config or {})
-    if is_personal:
-        for key in ("email", "password", "api_key", "_human_credential_bound"):
-            safe_config.pop(key, None)
+    safe_config, config_keys_hidden = target_config_view(dict(t.config or {}))
     return {
         "id": t.id,
         "tenant_id": t.tenant_id,
@@ -748,6 +768,7 @@ def _to_safe_target_view(t: PublishTargetConfig) -> Dict[str, Any]:
         "default_publish_state": t.default_publish_state,
         "enforce_draft_only": bool((t.config or {}).get("enforce_draft_only")),
         "config": safe_config,
+        "config_keys_hidden": config_keys_hidden,
         "has_credentials": bool(creds),
         "credential_keys": sorted(creds.keys()),
         "created_at": t.created_at,
@@ -783,14 +804,14 @@ async def _personal_target_for_human(
 ) -> PublishTargetConfig:
     user_id = _human_mcp_user_id(auth_ctx)
     if not user_id:
-        raise PermissionError("Menoinfo sending requires a signed-in human Tunnus user.")
+        raise OwnError("Menoinfo sending requires a signed-in human Tunnus user.")
     service = "linked-events" if target.target_type == "linked-events" else "menoinfo"
     credential = await db_manager.get_user_credential(
         tenant_cfg.id, user_id, service, "target", target.id
     )
     if not credential or not credential.password:
         label = "Linked Events API key" if service == "linked-events" else "Menoinfo login"
-        raise ValueError(
+        raise OwnError(
             f"Save your own {label} for target '{target.id}' before sending."
         )
     credentials = (
@@ -917,6 +938,10 @@ async def _execute_tool(
                 await verify_tenant_request_auth(tenant_cfg, auth_ctx.get("raw_token"))
             except HTTPException as exc:
                 return _oauth_challenge_result(public_url, str(exc.detail), scope="events:read mcp")
+
+    # A masked marker in a write would overwrite the real value with the mask: refuse it.
+    if name in WRITE_TOOL_NAMES and has_hidden_marker(args):
+        return _err_result(HIDDEN_REFUSAL)
 
     all_sources_requested = bool(args.get("all_sources")) or str(args.get("source") or "").strip().lower() == "all"
     source_cfg: Optional[SourceConfig] = None
@@ -1051,7 +1076,7 @@ async def _execute_tool(
         maps = MapsClient(tenant_cfg)
         try:
             if name == "list_map_views":
-                data = await maps.list_map_views()
+                data = mask_deep(await maps.list_map_views())
                 for view in data.get("views", []):
                     view["svg_url_template"] = f"/api/v1/maps/{view.get('slug')}/{{date}}/{{zoom}}.svg?tenant={tenant_cfg.id}"
                 return _ok_result({"tenant": tenant_cfg.id, **data})
@@ -1067,12 +1092,12 @@ async def _execute_tool(
             svg, headers = await maps.fetch_map_svg(slug, day, zoom, args.get("width"), args.get("height"))
             payload: Dict[str, Any] = {"tenant": tenant_cfg.id, "slug": slug, "date": day, "zoom": zoom, "svg": svg.decode("utf-8")}
             if headers.get("X-Sieve-Map-Warning"):
-                payload["warning"] = headers["X-Sieve-Map-Warning"]
+                payload["warning"] = mask_text(headers["X-Sieve-Map-Warning"])
             return _ok_result(payload)
         except MapsNotSupported:
             return _err_result("This tenant's event source has no map views.")
         except MapUpstreamError as exc:
-            return _err_result(f"Map upstream error ({exc.status}): {exc.detail}")
+            return _err_result(tool_failure_message("Map upstream error", exc))
 
     if name == "list_publish_targets":
         targets = await db_manager.list_targets(tenant_cfg.id)
@@ -1106,11 +1131,21 @@ async def _execute_tool(
                 event_key_prefix=log_prefix,
                 exclude_event_key_prefixes=log_excludes,
             )
+        viewer = viewer_of(auth_ctx)
+        identities = caller_identities(auth_ctx)
+        webhook_ids = [t.id for t in await db_manager.list_targets(tenant_cfg.id) if t.target_type == "webhook"]
         return _ok_result({
             "tenant": tenant_cfg.id,
             "source": src_cfg.id,
             "logs": [
-                lg.model_copy(update={"event_id": raw_event_id(tenant_cfg, src_cfg, lg.event_id)}).model_dump()
+                publish_log_view(
+                    lg,
+                    event_id=raw_event_id(tenant_cfg, src_cfg, lg.event_id),
+                    tenant_id=tenant_cfg.id,
+                    viewer=viewer,
+                    identities=identities,
+                    webhook_target_ids=webhook_ids,
+                )
                 for lg in logs
             ],
         })
@@ -1137,28 +1172,27 @@ async def _execute_tool(
         try:
             result = await sync_fn(tenant_cfg, source_cfg)
         except Exception as exc:
-            if source_cfg is None:
-                raise
-            return _err_result(f"Sync of source '{source_cfg.id}' failed: {exc}")
+            prefix = f"Sync of source '{source_cfg.id}' failed" if source_cfg else "Sync failed"
+            return _err_result(tool_failure_message(prefix, exc))
         status_info = await db_manager.get_sync_status(tenant_id=_storage_key_for(tenant_cfg, source_cfg))
         return _ok_result({
+            **sync_result_view(result),
             "tenant_id": tenant_cfg.id,
-            **result,
             "backend": status_info.get("backend", "in-memory"),
             "synced_at": datetime.now().isoformat(),
         })
 
     if name == "get_sync_status":
         status_info = await db_manager.get_sync_status(tenant_id=_storage_key_for(tenant_cfg, source_cfg))
-        return _ok_result(status_info)
+        return _ok_result(sync_status_view(status_info))
 
     if name == "get_tenant_health":
         client = get_client_fn(tenant_cfg)
         sync_info = await db_manager.get_sync_status(tenant_id=tenant_cfg.id)
         return _ok_result({
             "tenant_id": tenant_cfg.id,
-            "katrina_upstream": client.get_health(),
-            "cache": sync_info,
+            "katrina_upstream": upstream_health_view(client.get_health()),
+            "cache": sync_status_view(sync_info),
         })
 
     return _err_result(f"Unknown tool: {name}")
@@ -1244,6 +1278,15 @@ def _find_source_for_types(
     return None, None
 
 
+def _shown_external_url(target: PublishTargetConfig, url: Optional[str]) -> Optional[str]:
+    """A webhook's URL is its endpoint and may carry a secret in the path: scheme and host only."""
+    if not url:
+        return None
+    if target.target_type == "webhook":
+        return url_host_view(url)
+    return url_path_view(url)
+
+
 async def _publish_event_to_target(
     tenant_cfg: TenantConfig,
     event: EventDetail,
@@ -1267,8 +1310,8 @@ async def _publish_event_to_target(
             target = await _personal_target_for_human(
                 tenant_cfg, target, auth_ctx or {}
             )
-        except (PermissionError, ValueError) as exc:
-            return {"target_id": target.id, "ok": False, "error": str(exc)}
+        except OwnError as exc:
+            return {"target_id": target.id, "ok": False, "error": mask_text(str(exc))}
     adapter = create_target_adapter(target)
     pub_state = adapter.effective_publish_state(requested_state)  # type: ignore[arg-type]
     built_payload = adapter.build_payload(event, ov, pub_state)
@@ -1280,7 +1323,7 @@ async def _publish_event_to_target(
             "dry_run": True,
             "publish_state": pub_state,
             "enforce_draft_only": adapter.enforce_draft_only,
-            "payload": built_payload,
+            "payload": scrub_payload(built_payload, event.model_dump(mode="json")),
         }
 
     prev_logs = await db_manager.list_publish_logs(
@@ -1330,7 +1373,7 @@ async def _publish_event_to_target(
             "publish_state": pub_state,
             "enforce_draft_only": adapter.enforce_draft_only,
             "external_event_id": entry.external_event_id,
-            "external_url": entry.external_url,
+            "external_url": _shown_external_url(target, entry.external_url),
             "mock_mode": bool(pub_res.get("mock_mode")),
         }
     except asyncio.CancelledError:
@@ -1367,11 +1410,12 @@ async def _publish_event_to_target(
             completed_at=datetime.now(timezone.utc).isoformat(),
         )
         await db_manager.add_publish_log(entry)
+        # The stored log keeps the full text; the tool result gets only the generic sentence.
         return {
             "target_id": target.id,
             "ok": False,
             "action": action,
-            "error": str(exc),
+            "error": tool_failure_message("Publish failed", exc),
         }
 
 
@@ -1393,7 +1437,7 @@ async def _handle_sieve_write(name: str, tenant_cfg: TenantConfig, args: Dict[st
             await delete_native_event(key, event_id)
             return _ok_result({"deleted": True, "event_id": event_id, "source": src.id})
     except NativeEventError as exc:
-        return _err_result(exc.detail)
+        return _err_result(mask_text(exc.detail))
     detail = record_to_detail(record, tenant_cfg.name)
     return _ok_result({"event": {**detail.model_dump(), "source": src.id}, "source": src.id})
 
@@ -1467,12 +1511,12 @@ async def _handle_create_menoinfo_event(
     try:
         user_id = _human_mcp_user_id(auth_ctx)
         if not user_id:
-            raise PermissionError("Menoinfo sending requires a signed-in human Tunnus user.")
+            raise OwnError("Menoinfo sending requires a signed-in human Tunnus user.")
         credential = await db_manager.get_user_credential(
             tenant_cfg.id, user_id, "menoinfo", "source", src.id
         )
         if not credential or not credential.email or not credential.password:
-            raise ValueError(f"Save your own Menoinfo login for source '{src.id}' before sending.")
+            raise OwnError(f"Save your own Menoinfo login for source '{src.id}' before sending.")
         req = EventCreateRequest(
             title=title,
             start_time=start_time,
@@ -1534,7 +1578,16 @@ async def _handle_create_menoinfo_event(
                 completed_at=now,
             )
         )
-        return _ok_result({"mode": "source", "source_id": src.id, **res.model_dump()})
+        return _ok_result({
+            "mode": "source",
+            "source_id": src.id,
+            "ok": res.ok,
+            "tenant_id": res.tenant_id,
+            "external_id": res.external_id,
+            "external_url": url_host_view(res.external_url) if res.external_url else None,
+            "save_as_draft": res.save_as_draft,
+            "mock_mode": res.mock_mode,
+        })
     except asyncio.CancelledError:
         if req is not None:
             await asyncio.shield(
@@ -1573,7 +1626,7 @@ async def _handle_create_menoinfo_event(
                     completed_at=now,
                 )
             )
-        return _err_result(f"Menoinfo event creation failed: {exc}")
+        return _err_result(tool_failure_message("Menoinfo event creation failed", exc))
 
 
 async def _handle_create_linked_event(
@@ -1648,12 +1701,12 @@ async def _handle_create_linked_event(
     try:
         user_id = _human_mcp_user_id(auth_ctx)
         if not user_id:
-            raise PermissionError("Linked Events sending requires a signed-in human Tunnus user.")
+            raise OwnError("Linked Events sending requires a signed-in human Tunnus user.")
         credential = await db_manager.get_user_credential(
             tenant_cfg.id, user_id, "linked-events", "source", src.id
         )
         if not credential or not credential.password:
-            raise ValueError(
+            raise OwnError(
                 f"Save your own Linked Events API key for source '{src.id}' before sending."
             )
         write_req = LinkedEventWrite(
@@ -1720,7 +1773,7 @@ async def _handle_create_linked_event(
             "mode": "source",
             "source_id": src.id,
             "external_id": created.get("id") if isinstance(created, dict) else None,
-            "event": created,
+            "event": linked_event_view(created),
         })
     except asyncio.CancelledError:
         if body is not None:
@@ -1760,7 +1813,7 @@ async def _handle_create_linked_event(
                     completed_at=now,
                 )
             )
-        return _err_result(f"Linked Events creation failed: {exc}")
+        return _err_result(tool_failure_message("Linked Events creation failed", exc))
 
 
 async def _handle_publish_event_to_targets(
