@@ -1968,7 +1968,11 @@ async def _dispatch_mcp(request: Request, scoped_tenant: Optional[TenantConfig])
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
         if token:
-            auth_ctx = await verify_mcp_bearer_token(token)
+            auth_ctx = await verify_mcp_bearer_token(
+                token,
+                public_url=public_url,
+                tenant_audience=scoped_tenant.tunnus_audience if scoped_tenant else None,
+            )
 
     try:
         payload = await request.json()
