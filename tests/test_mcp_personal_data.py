@@ -395,6 +395,14 @@ def test_mask_contacts_masks_people_and_keeps_dates_and_ids():
         assert kept in masked
 
 
+def test_identity_code_needs_word_boundaries():
+    # inside a longer token: not an identity code, kept as it is
+    assert mask_contacts("ab123456A1234") == "ab123456A1234"
+    assert mask_contacts("x131280-917X") == "x131280-917X"
+    # a real code, with punctuation or spaces around it, is masked
+    assert mask_contacts("id 131280-917X.") == "id [id hidden]."
+
+
 def test_url_path_view_drops_query_and_userinfo():
     assert url_path_view("https://user:pw@hooks.example.test/h/public-path?email=a@b.example&token=t1") == \
         "https://hooks.example.test/h/public-path"

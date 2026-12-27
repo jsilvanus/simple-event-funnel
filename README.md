@@ -84,10 +84,10 @@ Palvelu tarjoaa:
 | `POST` | `/api/v1/admin/tenants/{tenant_id}/test` | Yhteystesti vuokralaisen käytössä oleviin lähteisiin (admin) |
 | `POST` | `/mcp`, `/{tenant_id}/mcp` | Streamable HTTP MCP (JSON-RPC 2.0): alustatason (`/mcp`) tai vuokralaiskohtainen MCP |
 | `GET` | `/.well-known/oauth-protected-resource` (+ `/mcp`, `/{tenant_id}/mcp`) | RFC 9728 OAuth Protected Resource Metadata MCP-asiakkaille |
-
-MCP-työkalut eivät palauta ihmisten nimiä, sähköposteja, puhelinnumeroita tai tilitunnuksia: AI näkee viitteet (`self`, `member:XXXXXXXX`) ja peitetyn yhteystiedon. Työkalulista ja rajoitukset: [docs/mcp-personal-data.md](./docs/mcp-personal-data.md) (englanniksi).
 | `GET` | `/.well-known/tunnus-discovery` | Tunnus Service Discovery -rekisteröintimanifesti |
 | `GET` | `/health` | Palvelun, PostgreSQL-tietokannan ja lähteiden terveystarkistus |
+
+MCP-työkalut eivät palauta ihmisten nimiä, sähköposteja, puhelinnumeroita tai tilitunnuksia: AI näkee viitteet (`self`, `member:XXXXXXXX`) ja peitetyn yhteystiedon. Työkalulista ja rajoitukset: [docs/mcp-personal-data.md](./docs/mcp-personal-data.md) (englanniksi).
 
 **Julkaisupalvelujen tunnukset:** Menoinfo/Townbase ja Linked Events käyttävät aina kirjautuneen Tunnus-käyttäjän omia, käyttäjä- ja kohdekohtaisesti tallennettuja tunnuksia. Jaettuja tenant- tai target-tunnuksia ei hyväksytä, eikä palvelutokeni voi lähettää näihin palveluihin. PostgreSQL-käytössä henkilökohtaisten salasanojen ja API-avainten salaus edellyttää ympäristömuuttujaa `PUBLISHING_CREDENTIALS_KEY` (aiemmin `MENOINFO_CREDENTIALS_KEY`; vähintään 32 tavun satunnainen, sovelluksen ulkopuolella hallittu salaisuus). Muuttujan on oltava sama kaikilla instansseilla. Tuotantolähetys estyy, ellei auditointirivi voida tallentaa PostgreSQL:ään ennen ulkoista pyyntöä.
 

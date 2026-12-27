@@ -1584,7 +1584,7 @@ async def _handle_create_menoinfo_event(
             "ok": res.ok,
             "tenant_id": res.tenant_id,
             "external_id": res.external_id,
-            "external_url": url_host_view(res.external_url) if res.external_url else None,
+            "external_url": url_path_view(res.external_url) if res.external_url else None,
             "save_as_draft": res.save_as_draft,
             "mock_mode": res.mock_mode,
         })
