@@ -95,11 +95,68 @@ def build_www_authenticate_header(
     return ", ".join(parts)
 
 
-async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
+def _claim_list(value: Any) -> List[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str)]
+    return []
+
+
+def mcp_token_audience_allowed(
+    claims: Dict[str, Any],
+    scopes: List[str],
+    public_url: Optional[str],
+    client_ids: List[str],
+    tenant_audience: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> bool:
+    """
+    Decides whether a validly signed Tunnus JWT was issued for this MCP endpoint. Accepted when one holds:
+    1. aud contains the MCP resource URL "<public url>/mcp", or, on a tenant-scoped endpoint,
+       "<public url>/<tenant_id>/mcp" for that tenant only;
+    2. aud contains one of this app's OIDC client ids, or azp/client_id equals one of them and
+       aud names no other http(s) resource;
+    3. aud contains the app's service audience (TUNNUS_AUDIENCE / tenant tunnus_audience);
+    4. the token carries the events:read or events:write scope (service clients).
+    """
+    aud_values = _claim_list(claims.get("aud"))
+    aud_set = set(aud_values)
+
+    if public_url:
+        base = public_url.rstrip("/")
+        resource_urls = {f"{base}/mcp"}
+        if tenant_id:
+            resource_urls.add(f"{base}/{tenant_id}/mcp")
+        if aud_set & resource_urls:
+            return True
+
+    own_client_ids = {c.strip() for c in client_ids if c and c.strip()}
+    if own_client_ids and aud_set & own_client_ids:
+        return True
+    token_client_id = str(claims.get("azp") or claims.get("client_id") or "")
+    other_http_resources = [a for a in aud_values if a.startswith(("http://", "https://"))]
+    if token_client_id and token_client_id in own_client_ids and not other_http_resources:
+        return True
+
+    service_audiences = {a for a in (auth_module.DEFAULT_TUNNUS_AUDIENCE, (tenant_audience or "").strip()) if a}
+    if aud_set & service_audiences:
+        return True
+
+    return bool({"events:read", "events:write"} & set(scopes))
+
+
+async def verify_mcp_bearer_token(
+    token: str,
+    public_url: Optional[str] = None,
+    tenant_audience: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Verifies a Bearer token for MCP:
     - Legacy ADMIN_TOKEN / ADMIN_BEARER_TOKEN -> superuser
-    - Tunnus JWT (user token with groups, or service token with events:read / events:write scopes)
+    - Tunnus JWT (user token with groups, or service token with events:read / events:write scopes),
+      which must also be issued for this MCP endpoint (see mcp_token_audience_allowed)
     """
     legacy_tokens = [
         t for t in (os.getenv("ADMIN_TOKEN", "").strip(), os.getenv("ADMIN_BEARER_TOKEN", "").strip()) if t
@@ -129,9 +186,16 @@ async def verify_mcp_bearer_token(token: str) -> Dict[str, Any]:
             issuer=issuer,
             options={"verify_aud": False},
         )
-        is_anon = bool(claims.get("anonymous") is True)
         raw_scope = claims.get("scope", "")
         scopes = raw_scope.split() if isinstance(raw_scope, str) else list(raw_scope or [])
+        client_ids = [
+            os.getenv("PARISH_OIDC_CLIENT_ID", "").strip(),
+            os.getenv("ADMIN_OIDC_CLIENT_ID", "").strip(),
+            str(oidc_cfg.get("client_id") or ""),
+        ]
+        if not mcp_token_audience_allowed(claims, scopes, public_url, client_ids, tenant_audience, tenant_id):
+            raise jwt.InvalidAudienceError("Token was not issued for this MCP endpoint.")
+        is_anon = bool(claims.get("anonymous") is True)
         groups = [] if is_anon else _extract_groups(claims)
         roles = [] if is_anon else map_groups_to_roles(groups, oidc_cfg["role_map"])
         is_superuser = (not is_anon) and (
