@@ -766,3 +766,86 @@ def test_parish_self_settings_and_admin_bearer_token(monkeypatch):
             assert stored.maps.bearer_token == "map-secret-123"
 
     asyncio.run(_run())
+
+
+def test_parish_sync_reports_upstream_errors(monkeypatch):
+    import src.parish_api as parish_api_mod
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            cr = await client.post(
+                "/api/v1/admin/tenants",
+                json={
+                    "id": "srk-sync-err",
+                    "name": "Sync Err Parish",
+                    "source_type": "katrina",
+                    "base_url": "https://www.katrina.fi/data/srk/riihimaki/lehteen",
+                    "srknimi": "riihimaki",
+                    "mock_mode": "always",
+                    "auth_mode": "none",
+                },
+            )
+            assert cr.status_code == 201, cr.text
+            upd = await client.put(
+                "/api/v1/parish/srk-sync-err/sources",
+                json={
+                    "katrina": {
+                        "enabled": True,
+                        "parish_id": "riihimaki",
+                        "base_url": "https://www.katrina.fi/data/srk/riihimaki/lehteen",
+                    },
+                    "kirkon_tapahtumat": {
+                        "enabled": True,
+                        "base_url": "https://api.kirkontapahtumat.example.fi",
+                        "token": "kt-secret-token-42",
+                    },
+                },
+            )
+            assert upd.status_code == 200, upd.text
+
+            class FailingAdapter:
+                is_configured = True
+
+                def __init__(self, msg: str):
+                    self._msg = msg
+
+                async def fetch_events(self):
+                    raise RuntimeError(self._msg)
+
+            orig_create = parish_api_mod.create_adapter
+
+            # 1. All sources fail -> 502 JSON with detail (not unhandled 500)
+            monkeypatch.setattr(
+                parish_api_mod,
+                "create_adapter",
+                lambda t, tid: FailingAdapter("upstream timeout at https://www.katrina.fi/data?tunnus=secret123"),
+            )
+            r_all = await client.post("/api/v1/parish/srk-sync-err/sync")
+            assert r_all.status_code == 502
+            detail = r_all.json()["detail"]
+            assert "kt:" in detail and "katrina:" in detail
+            assert "secret123" not in detail
+
+            # 2. One source succeeds, one fails -> 200 status="partial" with sources breakdown
+            def partial_adapter(t, tid=None):
+                if t.source_type == "katrina":
+                    return FailingAdapter("katrina 503")
+                return orig_create(t, tid)
+
+            monkeypatch.setattr(parish_api_mod, "create_adapter", partial_adapter)
+            r_part = await client.post("/api/v1/parish/srk-sync-err/sync")
+            assert r_part.status_code == 200
+            body = r_part.json()
+            assert body["status"] == "partial"
+            assert body["events_count"] > 0
+            by_id = {s["id"]: s for s in body["sources"]}
+            assert by_id["kt"]["ok"] is True
+            assert by_id["katrina"]["ok"] is False
+            assert "katrina 503" in by_id["katrina"]["error"]
+
+            # 3. Events endpoint reports per-collection cached_count
+            ev_kt = await client.get("/api/v1/parish/srk-sync-err/events?source=kt")
+            assert ev_kt.status_code == 200
+            assert ev_kt.json()["cached_count"] == body["events_count"]
+
+    asyncio.run(_run())

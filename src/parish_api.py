@@ -11,6 +11,7 @@ from fastapi.responses import Response
 from .adapters import create_adapter
 from .auth import authenticate_parish_staff, get_parish_oidc_config
 from .database import db_manager
+from .katrina_client import redact_error
 from .media import read_media_bytes, save_uploaded_image
 from .native_events import (
     NativeEventError,
@@ -563,17 +564,33 @@ async def parish_sync_events(
     tenant: TenantConfig = ctx["tenant"]
     targets = [resolve_source(tenant, source)] if (source or "").strip() else effective_sources(tenant)
     total = 0
+    outcomes: List[Dict[str, Any]] = []
     for src in targets:
-        adapter = create_adapter(_source_as_tenant(tenant, src), storage_key(tenant, src))
-        normalized, raw_items = await adapter.fetch_events()
-        await db_manager.save_events(normalized, raw_items, tenant_id=storage_key(tenant, src))
-        total += len(normalized)
+        key = storage_key(tenant, src)
+        try:
+            adapter = create_adapter(_source_as_tenant(tenant, src), key)
+            normalized, raw_items = await adapter.fetch_events()
+            await db_manager.save_events(normalized, raw_items, tenant_id=key)
+            total += len(normalized)
+            outcomes.append({"id": src.id, "type": src.type, "ok": True, "events_count": len(normalized), "error": None})
+        except Exception as exc:
+            message = redact_error(str(exc)) or exc.__class__.__name__
+            logger.warning("Parish sync failed for collection '%s' (tenant=%s): %s", src.id, tenant.id, message)
+            await db_manager.save_sync_error(tenant_id=key, error_message=message)
+            outcomes.append({"id": src.id, "type": src.type, "ok": False, "events_count": 0, "error": message})
+
+    failed = [o for o in outcomes if not o["ok"]]
+    if targets and len(failed) == len(targets):
+        detail = "; ".join(f"{o['id']}: {o['error']}" for o in failed)
+        raise HTTPException(status_code=502, detail=f"Sync failed: {detail}")
+
     return SyncResult(
-        status="success",
+        status="partial" if failed else "success",
         events_count=total,
         synced_at=datetime.now(timezone.utc).isoformat(),
         backend="postgresql" if db_manager.is_connected else "in-memory",
         tenant_id=tenant.id,
+        sources=outcomes,
     )
 
 
@@ -664,6 +681,7 @@ async def parish_list_events(
     items = filtered[offset:offset + limit]
     return {
         "total": total,
+        "cached_count": len(events),
         "page": page,
         "limit": limit,
         "has_next": (offset + limit) < total,

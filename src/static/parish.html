@@ -567,7 +567,11 @@
       sourceId: null,
     };
 
+    let noticeTimer = null;
     function showNotice(msg, isErr = false) {
+      const text = (msg === undefined || msg === null || String(msg).trim() === '')
+        ? (isErr ? 'Request failed' : 'Done')
+        : String(msg);
       const targetsDlg = document.getElementById('targetsDialog');
       const eventDlg = document.getElementById('eventDialog');
       const settingsDlg = document.getElementById('settingsDialog');
@@ -577,11 +581,12 @@
       if (settingsDlg && settingsDlg.open) targets.push(document.getElementById('settingsDialogNotice'));
       for (const el of targets) {
         if (!el) continue;
-        el.textContent = msg;
+        el.textContent = text;
         el.className = 'status-msg ' + (isErr ? 'err' : 'ok');
         el.classList.remove('hidden');
       }
-      setTimeout(() => {
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => {
         for (const el of targets) {
           if (el) el.classList.add('hidden');
         }
@@ -594,8 +599,23 @@
       if (state.bearerKey) headers['X-Tenant-Key'] = state.bearerKey;
       const res = await fetch(basePath + path, Object.assign({}, opts, { headers }));
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || res.statusText);
+        let message = '';
+        const text = await res.text().catch(() => '');
+        if (text) {
+          try {
+            const err = JSON.parse(text);
+            if (err && err.detail !== undefined && err.detail !== null) {
+              message = typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail);
+            } else if (err && err.message) {
+              message = String(err.message);
+            }
+          } catch {
+            if (!text.trim().startsWith('<')) {
+              message = text.trim().slice(0, 300);
+            }
+          }
+        }
+        throw new Error(message || res.statusText || `HTTP ${res.status}`);
       }
       return res.json();
     }
@@ -800,6 +820,9 @@
       state.total = data.total || 0;
       state.hasNext = !!data.has_next;
       state.sources = data.sources || [];
+      if (typeof data.cached_count === 'number') {
+        document.getElementById('syncBadge').textContent = `Cached: ${data.cached_count}`;
+      }
       if (!state.sourceId && data.source) {
         state.sourceId = data.source;
         if (isMultiSource()) sessionStorage.setItem(sourceStorageKey(), data.source);
@@ -1307,11 +1330,26 @@
     };
 
     document.getElementById('syncBtn').onclick = async () => {
+      const btn = document.getElementById('syncBtn');
+      const prevLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Syncing...';
       try {
         const res = await apiFetch(`/api/v1/parish/${encodeURIComponent(tenantId)}/sync`, { method: 'POST' });
-        showNotice(`Synced ${res.events_count} events.`);
+        const failed = (res.sources || []).filter(s => !s.ok);
+        if (failed.length) {
+          const errs = failed.map(s => `${s.id}: ${s.error || 'failed'}`).join('; ');
+          showNotice(`Synced ${res.events_count} events, but failed: ${errs}`, true);
+        } else {
+          showNotice(`Synced ${res.events_count} events.`);
+        }
         await loadContextAndEvents();
-      } catch (e) { showNotice(e.message, true); }
+      } catch (e) {
+        showNotice(e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
     };
     function openSettingsModal() {
       const s = (state.context && state.context.settings) || {};
